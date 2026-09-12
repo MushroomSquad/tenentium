@@ -326,3 +326,137 @@ behavior from today's `generator/new_context.py` (dropping these was a
 regression, not a simplification), and completing the Phase-3 port
 inventory (`src/shared/temporal/`, `src/shared/enums.py`,
 `src/shared/exceptions.py` were missed by the first plan draft).
+
+## 14. Second Amendment (2026-09-12, post second-round review of Rev 2 of the plan)
+
+Rev 2 of the implementation plan (built against §13) was itself reviewed
+by `oh-my-claudecode:critic` and `oh-my-claudecode:architect`. Both
+independently reached the same next-level diagnosis: §13's composition-root
+mechanism is the right *concept*, but two things underneath it were still
+wrong, and both are design gaps, not implementation slips — they recur in
+the plan wherever code is written, so they belong here rather than as
+plan-only fixes.
+
+**14.1 — Composition fragments are keyed on the wrong dimension.**
+§13 keyed contributions on `framework` (`templates/<axis>/<value>/framework/<fw>/fragment.<marker>.tmpl`).
+But the actual thing that varies is the **composition protocol** a
+framework speaks — Dishka DI registration, FastAPI's `APIRouter.include_router`,
+Flask's `Blueprint` registration, Litestar's `route_handlers` list, Django's
+`INSTALLED_APPS`/`urls.py`, Robyn's manual `register(app)` calls — and
+three of the five frameworks in scope (FastAPI, Flask, Litestar) share the
+*same* DI protocol (Dishka) while differing only in routing protocol. Keying
+on `framework` forces byte-identical fragments to be hand-cloned per
+framework (verified during review: Rev 2's plan did this with literal `cp`
+loops), which is exactly the copy-paste-drift risk §13 was written to
+eliminate, just relocated one level down.
+
+**Fix:** `internal/compat.FrameworkInfo` gains `CompositionProtocols
+[]string` — the ordered list of protocols that framework speaks, e.g.
+`fastapi: ["dishka", "fastapi-router", "fastapi-exceptions"]`,
+`flask: ["dishka", "flask-blueprint"]`, `litestar: ["dishka", "litestar-routes"]`,
+`django: ["django-apps", "django-urls"]`, `robyn: ["robyn-register"]`.
+Composition fragments move to `templates/<axis>/<value>/contrib/<protocol>/fragment.<marker>.tmpl`,
+collected for whichever protocols the active framework declares — so a
+`di-import`/`di-provide` fragment pair written once under `contrib/dishka/`
+serves FastAPI, Flask, and Litestar with no duplication, and a 6th
+Dishka-based framework needs no new fragments on any existing kernel axis,
+only a `CompositionProtocols` entry naming `"dishka"`.
+
+**14.2 — Kernel axes still carry framework-coupled inbound code, not just
+their composition fragments.** §13 only carved out composition-*root*
+files (`providers.py`, `router.py`, ...) as framework-scoped. It implicitly
+assumed everything else inside `tenancy/on`, `auth/authentik`, and
+`secrets/openbao` was framework-neutral. It is not: their inbound HTTP
+adapters (route handlers, per-context routers) import the web framework
+directly, and moving those trees into a kernel axis wholesale (as §13's own
+examples showed) ships FastAPI-only code into every framework's project
+regardless of which framework was chosen — the identical failure class §13
+exists to prevent, one layer further in.
+
+**Fix:** a kernel axis's directory gains a third reserved subtree,
+alongside its ordinary content and its `contrib/<protocol>/` fragments:
+`templates/<axis>/<value>/protocol/<protocol>/<same-relative-paths-as-ordinary-content>`.
+Files here are rendered **only** when the active framework declares that
+protocol, at the same output paths ordinary axis content would use (the
+`protocol/<protocol>/` prefix is stripped, not preserved). `tenancy/on`'s
+FastAPI-specific router and route handlers move to
+`templates/tenancy/on/protocol/fastapi-router/src/tenancy/infrastructure/adapters/inbound/http/**`;
+its framework-agnostic domain/application/outbound code stays as ordinary
+axis content. The renderer that walks an axis's ordinary content
+(`RenderAxis`) must skip both `contrib/` and `protocol/` as reserved
+subtrees — walking them unfiltered was the concrete mechanism by which
+Rev 2's implementation broke (verified: it caused `{{INSERT:...}}` markers
+to be parsed as literal Go templates and produced spurious
+"unknown fragment marker" errors on every real axis combination).
+
+**14.3 — An entity must not import a kernel axis's concrete type; it may
+depend only on a `core`-defined shape.** The `team` demo entity's
+framework-agnostic domain/application code imported `TenantContext`
+directly from `tenancy/on` and Authentik client types directly from
+`auth/authentik` — so `--tenancy=false` or `--auth self-hosted` broke
+`team`'s own import graph, independent of any composition-root or protocol
+fix. This is the same class of error as 14.1/14.2 (an axis assuming another
+specific axis is active) but at the entity layer.
+
+**Fix:** `core` (§13's always-active axis) defines a structural
+`AuthContext` type — a `typing.Protocol` (or an equivalent minimal
+dataclass) exposing exactly `sub`, `org_slug`, `roles`, `grants` — the
+common shape every auth adapter's context object already has. Entity
+domain/application code depends on `core`'s `AuthContext`, never on
+`tenancy/on`'s `TenantContext` or any concrete auth adapter's context
+class directly; `TenantContext` and `SelfHostedAuthContext` satisfy
+`AuthContext` structurally, requiring no inheritance and no change to
+either adapter. This makes `--entities team` valid under every
+tenancy/auth combination, closing the gap without a declarative
+"entity requires axis X" gate (which would only make the failure loud
+instead of removing it).
+
+**14.4 — Package `__init__.py` files are derived, not enumerated.**
+§13's `core` axis was given earlier as a place to move all of `src/`'s
+(empty) `__init__.py` files wholesale. That ships package-marker files for
+axes that were never selected (e.g. `src/shared/db/__init__.py` in a
+`db=none` project) and is blind to `layout`'s effect on directory shape.
+**Fix:** the generation pipeline itself ensures an `__init__.py` exists in
+every directory that ends up containing a rendered `.py` file, as a final
+step after all axes/entities are rendered and before the atomic write —
+derived from the actual output file set, never from a static list.
+
+**14.5 — A fragment that lands inside a Python block body must degrade
+gracefully to zero contributions.** A composition template with a marker
+as the sole content of a function body (e.g. Flask's
+`register_blueprints`) is syntactically invalid Python when nothing
+contributes to that marker. **Fix:** any such template must open the
+block with a bare `pass` statement before the marker, so an empty render
+stays valid regardless of contribution count — a "zero contributions is
+default behavior, not an error" is not a corner case here; `db=none`,
+`secrets=none`, and `--entities` (empty) are all first-class, encouraged
+choices per §2.
+
+**14.6 — `add-entity` should use the mechanism §13 built, not stay at
+parity with the tool it replaces.** Composition fragments are now
+data collected from axis/entity templates, not a hand-maintained Python
+file — so unlike `generator/new_context.py`'s equivalent limitation
+(a real, load-bearing constraint under the old design), regenerating a
+project's composition-root files after `add-entity` is a re-run of the
+same pure assembly step `generate` already performs, over the manifest's
+already-recorded axis choices plus the updated entity list. The one real
+risk is clobbering a hand-edited composition-root file. **Fix:**
+`add-entity` regenerates composition-root files by default, guarded by a
+content hash of each composition-root file recorded in the manifest at
+`new`/`add-entity` time — if the on-disk file's hash no longer matches the
+recorded hash (meaning a human edited it since), `add-entity` leaves it
+untouched and prints the specific lines the entity would have
+contributed, rather than silently overwriting a hand edit or silently
+leaving the registration undone.
+
+Everything else the second review round found — the Django composition
+registry referencing a path no task creates, the reverted (and wrong)
+`DomainError` import "correction," incorrect provider names/missing
+provider imports in cloned fragments, an unconditional `temporal_settings`
+import in tenancy's own provider, an oversimplified router/exception-map
+composition template that drops real, already-existing behavior (the
+`/api/v1` prefix, the health-check route, the four base domain exception
+categories), golden fixtures polluted by running the smoke check inside
+the fixture directory itself, and several smaller issues — are plan-level
+defects with concrete, narrow fixes, addressed directly in the plan's
+next revision rather than requiring further spec changes.
