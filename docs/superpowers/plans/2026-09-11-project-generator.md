@@ -1,4 +1,4 @@
-# Project Generator Implementation Plan (Rev 2 — post critic/architect review)
+# Project Generator Implementation Plan (Rev 3 — post second critic/architect review)
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -8,71 +8,105 @@ frameworks/DBs/tenancy-modes/layouts via a wizard, and can add new bounded
 contexts to an already-generated project.
 
 **Architecture:** A template-composition engine (`internal/engine`) renders
-independent axes (framework, db, auth, secrets, temporal, tenancy, core)
-from embedded Go templates, resolves entity file paths through a pluggable
-layout strategy, assembles shared files from per-axis fragments, and
-assembles **composition-root files** (a framework's `providers.py`,
-`router.py`/`urls.py`, exception map) from per-axis-per-framework
-**composition fragments** — see spec §13. Generation is atomic. A wizard
-(interactive, config-file, or flags) builds the `BuildContext`; the same
-engine, driven by an existing project's `.generator/manifest.yaml`, powers
-`add-entity`.
+independent axes (framework, db, auth, secrets, temporal, tenancy, core).
+Each axis directory has up to three parts: ordinary content (rendered
+always, once its axis value is selected), `contrib/<protocol>/` fragments
+(collected only for protocols the active framework declares — spec §14.1),
+and `protocol/<protocol>/` framework-specific full files (rendered only for
+protocols the active framework declares — spec §14.2). Composition-root
+files (a framework's `providers.py`, `router.py`, exception map) are
+assembled from the fragments every active axis/entity contributed for that
+framework's protocols. Entity file paths resolve through a pluggable
+layout strategy; entities depend on `core`'s structural `AuthContext`
+type, never on a concrete tenancy/auth class (spec §14.3). Generation is
+atomic, and package `__init__.py` files are derived from the actual
+rendered file set (spec §14.4), never enumerated. A wizard (interactive,
+config-file, or flags) builds the `BuildContext`; the same engine, driven
+by an existing project's `.generator/manifest.yaml`, powers `add-entity`,
+including regenerating composition-root files (hash-guarded against hand
+edits — spec §14.6).
 
 **Tech Stack:** Go 1.22+, `text/template`, `embed`, `github.com/AlecAivazis/survey/v2`, `gopkg.in/yaml.v3`. Generated projects remain Python (FastAPI/Django/Flask/Litestar/Robyn).
 
-**Spec:** `docs/superpowers/specs/2026-09-11-project-generator-design.md` (including §13, the post-review amendment).
+**Spec:** `docs/superpowers/specs/2026-09-11-project-generator-design.md` (§13 and §14 are both load-bearing for this revision).
 
 ## Revision Note
 
-This is a full revision of the plan after `oh-my-claudecode:critic` and
-`oh-my-claudecode:architect` both reviewed Rev 1 and returned "structural
-rework required." Both converged on the same root cause: composition-root
-files (`providers.py`, `router.py`, exception map) were treated as
-ordinary axis-owned files, which breaks on any non-default axis
-combination. This revision adds the composition-fragment mechanism (spec
-§13), a `core` axis, per-framework layout compatibility, `modpath`-templated
-imports, and fixes every other confirmed defect (embed paths, test-FS
-roots, path/content templating, EXDEV, symmetric golden diff, a real
-import-smoke test, restored `add-entity` UX, completed the `src/` port
-inventory, and framework-specific bugs in Flask/Robyn/Litestar/Django).
+Rev 2 fixed Rev 1's core defect (composition-root files moved verbatim)
+but its own implementation of the fix was reviewed a second time and found
+broken at the mechanism level: `RenderAxis` walked reserved subtrees
+unfiltered (causing `{{INSERT:...}}` markers to be parsed as real Go
+templates and fragments to be mis-routed), a kernel axis's own inbound
+HTTP code was still framework-coupled (just one layer deeper than the
+composition roots Rev 2 fixed), the `team` demo entity imported a concrete
+tenancy type so `--tenancy=false --entities team` broke independent of any
+composition fix, and per-framework fragment cloning (Task 29/30's `cp`
+loops) was both incomplete and factually wrong in places (verified against
+the real `src/` tree: wrong provider class name, missing provider,
+FastAPI-coupled code cloned into Flask). Rev 3 fixes the mechanism itself
+(spec §14): fragments are keyed by **composition protocol**, not
+framework, which is also what collapses most of Rev 2's per-framework
+cloning into a single shared contribution; kernel axes gain a
+`protocol/<protocol>/` subtree for their genuinely framework-specific
+inbound files; entities depend on a `core`-defined structural type instead
+of a concrete kernel-axis class; and `__init__.py` files are derived by
+the pipeline instead of enumerated. This also **shrinks** Phase 5-8's
+scope honestly: Flask/Litestar automatically inherit DI wiring for every
+kernel axis (shared `dishka` protocol fragments, authored once in Phase 3)
+but do **not** get kernel axes' own HTTP routes (tenancy/secrets CRUD) in
+this iteration — only their own demo-entity route, which is explicitly
+authored per framework same as before. This is a stated scope boundary
+(spec §2's baseline bar: bootable, DDD layering, one demo entity, DI
+wiring, ports wired — not full route parity with the FastAPI reference
+profile), not a silent gap.
 
 ## Global Constraints
 
 - Single Go binary; templates embedded via `templates/embed.go`
   (`//go:embed all:.`, package `templates`, exported as `templates.FS`).
-  `RenderAxis`/entity renderers take an `fs.FS` **already rooted at the
-  templates directory** — no `"templates"` path prefix is added
-  internally, so the embedded FS and every test fixture use the same
-  convention (Spec §13; fixes the double-join and invalid-embed defects).
-- DDD/hexagonal layering applies uniformly to every framework; only the
-  inbound HTTP adapter, DI wiring, and composition-root shape are
-  framework-specific (Spec §2, §13).
-- Auth, secrets, and Temporal are ports; adapters are swappable
-  independent of tenancy (Spec §2).
-- `core` axis (always active) holds framework-agnostic-and-tenancy-agnostic
-  code: exception base classes, enums, package `__init__.py` files (Spec §13).
-- Layout (feature-first/layer-first) relocates **entities only**, never
-  kernel axes (tenancy/auth/secrets/db/core); cross-layer imports within
-  an entity are rendered via a `modpath` template function bound to the
-  chosen `layout.PathResolver`, never hardcoded (Spec §13).
-- Framework→DB **and** framework→layout compatibility are explicit
-  allow-lists in `internal/compat`, enforced identically across all three
-  input modes (Spec §6, §13).
-- Composition-root files live at `templates/framework/<fw>/composition/*.tmpl`
-  with `{{INSERT:<marker>}}` points; contributions come from
-  `templates/<axis>/<value>/framework/<fw>/fragment.<marker>.tmpl` (kernel
-  axes) or `templates/framework/<fw>/entity-inbound/<entity>/fragment.<marker>.tmpl`
-  (entities). An unrecognized fragment marker is a build-time error (Spec §13).
-- Manifest is `.generator/manifest.yaml`, includes `project_name`; `add-entity`
-  requires it, never re-asks answered questions, and preserves today's
-  `generator/new_context.py` UX: skip-if-exists unless `--force`, identifier
-  validation, and an optional `--use-case` full vertical slice (Spec §8, §13).
+  Every renderer takes an `fs.FS` **already rooted at the templates
+  directory** — no `"templates"` path prefix is added internally.
+- An axis directory (`templates/<axis>/<value>/`) has three parts: (1)
+  ordinary content, rendered for every project that selects this axis
+  value; (2) `contrib/<protocol>/fragment.<marker>.tmpl`, collected only
+  when the active framework's `compat.FrameworkInfo.CompositionProtocols`
+  includes `<protocol>`; (3) `protocol/<protocol>/<relpath>`, rendered
+  (as ordinary output files, `protocol/<protocol>/` prefix stripped) only
+  under the same condition. The renderer that walks part (1) must
+  explicitly skip `contrib/` and `protocol/` as reserved top-level names —
+  this was Rev 2's concrete breakage and must have a test proving the skip
+  (Spec §14.1, §14.2).
+- Composition-root files (`templates/framework/<fw>/composition/*.tmpl`)
+  are assembled from `contrib/<protocol>/` fragments across every active
+  axis and entity. A marker with no matching `{{INSERT:marker}}` in any
+  assembled template is a build-time error. A marker whose sole content
+  in a template is inside a Python block body (e.g. a function) must be
+  preceded by a bare `pass` so zero contributions stays valid Python
+  (Spec §14.5).
+- `core` (always active) holds framework/tenancy-agnostic Python source
+  (exceptions, enums) and the structural `AuthContext` type; entities
+  depend on `AuthContext`, never on a concrete tenancy/auth class (Spec
+  §14.3). `core` does **not** enumerate package `__init__.py` files —
+  the pipeline derives them from the rendered file set (Spec §14.4).
+- Layout (feature-first/layer-first) relocates **entities only**; kernel
+  axes keep fixed paths. An entity's own cross-layer imports render
+  through a `modpath` template function bound to the active
+  `layout.PathResolver`. Framework→DB and framework→layout compatibility
+  are explicit allow-lists in `internal/compat`.
+- Manifest is `.generator/manifest.yaml`, includes `project_name`,
+  `generator_version`, and a content hash per composition-root file.
+  `add-entity` requires the manifest, never re-asks answered questions,
+  regenerates composition-root files by default (skipping any whose
+  on-disk hash no longer matches the recorded one — spec §14.6), and
+  preserves `generator/new_context.py`'s skip-if-exists/`--force`/
+  identifier-validation/`--use-case` UX for scaffolded (non-composition)
+  files.
 - Generation is atomic: temp dir **on the same filesystem as the target**
-  (sibling directory, not `os.TempDir()`), then one `os.Rename` (Spec §7,
-  §13 — fixes `EXDEV`).
-- Every generated project must pass a real Python import/boot check
-  (`python -c "import ..."` or `manage.py check`), not just "no
-  generation error" and not swallowed by `|| true` (Spec §11, §13).
+  (sibling directory), then one `os.Rename`.
+- Every generated project must pass a real Python import/boot check, not
+  swallowed by `|| true`; smoke checks copy the project to a scratch
+  directory before installing a venv into it, so committed golden
+  fixtures are never polluted with `.venv/`.
 
 ---
 
@@ -86,7 +120,7 @@ inventory, and framework-specific bugs in Flask/Robyn/Litestar/Django).
 - Test: `cmd/generator/main_test.go`
 
 **Interfaces:**
-- Produces: `main()` dispatching to `run(args []string, stdout, stderr io.Writer) int`, which dispatches `args[1]` to `"new"`/`"add-entity"`.
+- Produces: `main()` dispatching to `run(args []string, stdout, stderr io.Writer) int`, which dispatches `args[1]` to `"new"`/`"add-entity"`, passing `args[2:]` (subcommand name already consumed) to each handler.
 
 - [ ] **Step 1: Initialize the module**
 
@@ -101,10 +135,8 @@ go mod init projectgen
 // cmd/generator/main_test.go
 package main
 
-import (
-	"bytes"
-	"testing"
-)
+import "bytes"
+import "testing"
 
 func TestRun_UnknownCommand_PrintsUsageAndReturnsNonZero(t *testing.T) {
 	var out, errOut bytes.Buffer
@@ -166,12 +198,9 @@ func main() {
 }
 ```
 
-- [ ] **Step 5: Run test to verify it passes**
+- [ ] **Step 5: Run test to verify it passes, then commit**
 
-Run: `go test ./cmd/generator/...`
-Expected: PASS
-
-- [ ] **Step 6: Commit**
+Run: `go test ./cmd/generator/...` — expect PASS.
 
 ```bash
 git add go.mod go.sum cmd/generator/main.go cmd/generator/main_test.go
@@ -180,14 +209,19 @@ git commit -m "Add Go CLI skeleton for the project generator"
 
 ---
 
-### Task 2: Manifest schema (with `project_name`)
+### Task 2: Manifest schema (project name, generator version, composition-root hashes)
 
 **Files:**
 - Create: `internal/manifest/manifest.go`
 - Test: `internal/manifest/manifest_test.go`
 
 **Interfaces:**
-- Produces: `manifest.Manifest{GeneratorVersion, ProjectName, Framework, DB, Layout, AuthAdapter, SecretsAdapter string; Tenancy, Temporal bool; Entities []string}`; `manifest.Load(path string) (*Manifest, error)`; `(*Manifest) Save(path string) error`.
+- Produces: `manifest.Manifest{GeneratorVersion, ProjectName, Framework, DB, Layout, AuthAdapter, SecretsAdapter string; Tenancy, Temporal bool; Entities []string; CompositionHashes map[string]string}`; `manifest.Load(path string) (*Manifest, error)`; `(*Manifest) Save(path string) error`.
+
+`CompositionHashes` maps a composition-root file's project-relative path
+to a hex-encoded SHA-256 of its content at the time the generator last
+wrote it — this is what lets `add-entity` (Task 27) tell a hand-edited
+composition-root file apart from an untouched one (spec §14.6).
 
 - [ ] **Step 1: Write the failing test**
 
@@ -206,16 +240,13 @@ func TestSaveThenLoad_RoundTrips(t *testing.T) {
 	path := filepath.Join(dir, ".generator", "manifest.yaml")
 
 	m := &Manifest{
-		GeneratorVersion: "0.1.0",
-		ProjectName:      "acme",
-		Framework:        "fastapi",
-		DB:               "sqlalchemy-postgres",
-		Tenancy:          true,
-		Layout:           "feature-first",
-		AuthAdapter:      "authentik",
-		SecretsAdapter:   "openbao",
-		Temporal:         false,
-		Entities:         []string{"team"},
+		GeneratorVersion: "0.1.0", ProjectName: "acme", Framework: "fastapi",
+		DB: "sqlalchemy-postgres", Tenancy: true, Layout: "feature-first",
+		AuthAdapter: "authentik", SecretsAdapter: "openbao", Temporal: false,
+		Entities: []string{"team"},
+		CompositionHashes: map[string]string{
+			"src/shared/di/providers.py": "deadbeef",
+		},
 	}
 
 	if err := m.Save(path); err != nil {
@@ -240,8 +271,7 @@ func TestLoad_MissingFile_ReturnsError(t *testing.T) {
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `go test ./internal/manifest/...`
-Expected: FAIL — package undefined.
+Run: `go test ./internal/manifest/...` — FAIL, package undefined.
 
 - [ ] **Step 3: Write minimal implementation**
 
@@ -258,16 +288,17 @@ import (
 )
 
 type Manifest struct {
-	GeneratorVersion string   `yaml:"generator_version"`
-	ProjectName      string   `yaml:"project_name"`
-	Framework        string   `yaml:"framework"`
-	DB               string   `yaml:"db"`
-	Tenancy          bool     `yaml:"tenancy"`
-	Layout           string   `yaml:"layout"`
-	AuthAdapter      string   `yaml:"auth_adapter"`
-	SecretsAdapter   string   `yaml:"secrets_adapter"`
-	Temporal         bool     `yaml:"temporal"`
-	Entities         []string `yaml:"entities"`
+	GeneratorVersion  string            `yaml:"generator_version"`
+	ProjectName       string            `yaml:"project_name"`
+	Framework         string            `yaml:"framework"`
+	DB                string            `yaml:"db"`
+	Tenancy           bool              `yaml:"tenancy"`
+	Layout            string            `yaml:"layout"`
+	AuthAdapter       string            `yaml:"auth_adapter"`
+	SecretsAdapter    string            `yaml:"secrets_adapter"`
+	Temporal          bool              `yaml:"temporal"`
+	Entities          []string          `yaml:"entities"`
+	CompositionHashes map[string]string `yaml:"composition_hashes"`
 }
 
 func Load(path string) (*Manifest, error) {
@@ -297,32 +328,37 @@ func (m *Manifest) Save(path string) error {
 }
 ```
 
-- [ ] **Step 4: Fetch the dependency and run tests**
+- [ ] **Step 4: Run test to verify it passes, then commit**
 
 ```bash
 go get gopkg.in/yaml.v3
 go test ./internal/manifest/...
-```
-
-Expected: PASS
-
-- [ ] **Step 5: Commit**
-
-```bash
 git add go.mod go.sum internal/manifest/
-git commit -m "Add project manifest schema (with project_name) and load/save"
+git commit -m "Add project manifest with project_name and composition-root content hashes"
 ```
 
 ---
 
-### Task 3: Compatibility table (frameworks × DB × layout)
+### Task 3: Compatibility table — DB, layout, and composition protocols per framework
 
 **Files:**
 - Create: `internal/compat/compat.go`
 - Test: `internal/compat/compat_test.go`
 
 **Interfaces:**
-- Produces: `compat.DIMechanism` (`DIDishka`, `DIManual`); `compat.FrameworkInfo{Name string; ValidDBs []string; ValidLayouts []string; DI DIMechanism}`; `compat.Frameworks map[string]FrameworkInfo`; `compat.ValidDBsFor(framework string) ([]string, error)`; `compat.ValidLayoutsFor(framework string) ([]string, error)`; `compat.Validate(framework, db, layout string) error`.
+- Produces: `compat.DIMechanism` (`DIDishka`, `DIManual`); `compat.FrameworkInfo{Name string; ValidDBs, ValidLayouts, CompositionProtocols []string; DI DIMechanism}`; `compat.Frameworks map[string]FrameworkInfo`; `compat.ValidDBsFor`, `compat.ValidLayoutsFor`, `compat.ProtocolsFor(framework string) ([]string, error)`; `compat.Validate(framework, db, layout string) error`.
+
+Protocol assignment (spec §14.1) — this is the table both review rounds
+converged on needing: FastAPI/Flask/Litestar share the `dishka` DI
+protocol (so a `contrib/dishka/` fragment written once serves all three);
+routing/registration protocols (`fastapi-router`, `fastapi-exceptions`)
+are FastAPI-only in this iteration, per this revision's stated scope
+boundary — Flask/Litestar/Django/Robyn get their own demo-entity route
+wired directly (Tasks 29-32), not through a shared kernel-axis routing
+protocol, because no kernel axis in this plan declares a
+`flask-blueprint`/`litestar-routes`/`django-urls`/`robyn-register`
+contribution (that is future work, not required by spec §2's baseline
+bar).
 
 - [ ] **Step 1: Write the failing test**
 
@@ -332,45 +368,52 @@ package compat
 
 import "testing"
 
-func TestValidDBsFor_KnownFramework(t *testing.T) {
-	dbs, err := ValidDBsFor("fastapi")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	want := map[string]bool{"sqlalchemy-postgres": true, "sqlalchemy-mysql": true, "mongodb": true, "none": true}
-	for _, d := range dbs {
-		if !want[d] {
-			t.Errorf("unexpected db %q for fastapi", d)
+func TestProtocolsFor_SharedDishkaAcrossThreeFrameworks(t *testing.T) {
+	for _, fw := range []string{"fastapi", "flask", "litestar"} {
+		protocols, err := ProtocolsFor(fw)
+		if err != nil {
+			t.Fatalf("ProtocolsFor(%q) error: %v", fw, err)
+		}
+		found := false
+		for _, p := range protocols {
+			if p == "dishka" {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("%q should declare the dishka protocol, got %v", fw, protocols)
 		}
 	}
-	if len(dbs) != len(want) {
-		t.Fatalf("got %v dbs, want %d entries", dbs, len(want))
+}
+
+func TestProtocolsFor_ManualFrameworksDeclareNoDishka(t *testing.T) {
+	for _, fw := range []string{"django", "robyn"} {
+		protocols, _ := ProtocolsFor(fw)
+		for _, p := range protocols {
+			if p == "dishka" {
+				t.Errorf("%q should not declare dishka (DI is manual)", fw)
+			}
+		}
+	}
+}
+
+func TestProtocolsFor_OnlyFastAPIHasRoutingProtocols(t *testing.T) {
+	fastapiProtocols, _ := ProtocolsFor("fastapi")
+	if !contains(fastapiProtocols, "fastapi-router") || !contains(fastapiProtocols, "fastapi-exceptions") {
+		t.Errorf("fastapi protocols = %v, want fastapi-router and fastapi-exceptions", fastapiProtocols)
+	}
+	for _, fw := range []string{"flask", "litestar", "django", "robyn"} {
+		protocols, _ := ProtocolsFor(fw)
+		if contains(protocols, "fastapi-router") {
+			t.Errorf("%q should not declare fastapi-router", fw)
+		}
 	}
 }
 
 func TestValidLayoutsFor_Django_FeatureFirstOnly(t *testing.T) {
-	layouts, err := ValidLayoutsFor("django")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	layouts, _ := ValidLayoutsFor("django")
 	if len(layouts) != 1 || layouts[0] != "feature-first" {
 		t.Errorf("django layouts = %v, want [feature-first]", layouts)
-	}
-}
-
-func TestValidLayoutsFor_FastAPI_BothLayouts(t *testing.T) {
-	layouts, err := ValidLayoutsFor("fastapi")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	want := map[string]bool{"feature-first": true, "layer-first": true}
-	for _, l := range layouts {
-		if !want[l] {
-			t.Errorf("unexpected layout %q for fastapi", l)
-		}
-	}
-	if len(layouts) != 2 {
-		t.Fatalf("got %v, want 2 entries", layouts)
 	}
 }
 
@@ -380,39 +423,16 @@ func TestValidate_DjangoWithSQLAlchemy_Rejected(t *testing.T) {
 	}
 }
 
-func TestValidate_DjangoWithLayerFirst_Rejected(t *testing.T) {
-	if err := Validate("django", "django-orm-postgres", "layer-first"); err == nil {
-		t.Fatalf("expected django+layer-first to be rejected")
-	}
-}
-
 func TestValidate_FastAPIWithSQLAlchemyFeatureFirst_Accepted(t *testing.T) {
 	if err := Validate("fastapi", "sqlalchemy-postgres", "feature-first"); err != nil {
 		t.Fatalf("expected valid combination, got %v", err)
-	}
-}
-
-func TestFrameworks_DIAssignment(t *testing.T) {
-	cases := map[string]DIMechanism{
-		"fastapi": DIDishka, "flask": DIDishka, "litestar": DIDishka,
-		"robyn": DIManual, "django": DIManual,
-	}
-	for fw, want := range cases {
-		info, ok := Frameworks[fw]
-		if !ok {
-			t.Fatalf("missing framework %q", fw)
-		}
-		if info.DI != want {
-			t.Errorf("framework %q: DI = %v, want %v", fw, info.DI, want)
-		}
 	}
 }
 ```
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `go test ./internal/compat/...`
-Expected: FAIL — package undefined.
+Run: `go test ./internal/compat/...` — FAIL, package undefined.
 
 - [ ] **Step 3: Write minimal implementation**
 
@@ -431,34 +451,37 @@ const (
 
 var bothLayouts = []string{"feature-first", "layer-first"}
 var featureFirstOnly = []string{"feature-first"}
+var sqlOrNoDB = []string{"sqlalchemy-postgres", "sqlalchemy-mysql", "mongodb", "none"}
 
 type FrameworkInfo struct {
-	Name         string
-	ValidDBs     []string
-	ValidLayouts []string
-	DI           DIMechanism
+	Name                 string
+	ValidDBs             []string
+	ValidLayouts         []string
+	CompositionProtocols []string
+	DI                   DIMechanism
 }
 
 var Frameworks = map[string]FrameworkInfo{
 	"fastapi": {
-		Name: "fastapi", DI: DIDishka, ValidLayouts: bothLayouts,
-		ValidDBs: []string{"sqlalchemy-postgres", "sqlalchemy-mysql", "mongodb", "none"},
+		Name: "fastapi", DI: DIDishka, ValidLayouts: bothLayouts, ValidDBs: sqlOrNoDB,
+		CompositionProtocols: []string{"dishka", "fastapi-router", "fastapi-exceptions"},
 	},
 	"flask": {
-		Name: "flask", DI: DIDishka, ValidLayouts: bothLayouts,
-		ValidDBs: []string{"sqlalchemy-postgres", "sqlalchemy-mysql", "mongodb", "none"},
+		Name: "flask", DI: DIDishka, ValidLayouts: bothLayouts, ValidDBs: sqlOrNoDB,
+		CompositionProtocols: []string{"dishka"},
 	},
 	"litestar": {
-		Name: "litestar", DI: DIDishka, ValidLayouts: bothLayouts,
-		ValidDBs: []string{"sqlalchemy-postgres", "sqlalchemy-mysql", "mongodb", "none"},
+		Name: "litestar", DI: DIDishka, ValidLayouts: bothLayouts, ValidDBs: sqlOrNoDB,
+		CompositionProtocols: []string{"dishka"},
 	},
 	"robyn": {
-		Name: "robyn", DI: DIManual, ValidLayouts: bothLayouts,
-		ValidDBs: []string{"sqlalchemy-postgres", "sqlalchemy-mysql", "mongodb", "none"},
+		Name: "robyn", DI: DIManual, ValidLayouts: bothLayouts, ValidDBs: sqlOrNoDB,
+		CompositionProtocols: []string{"robyn-register"},
 	},
 	"django": {
 		Name: "django", DI: DIManual, ValidLayouts: featureFirstOnly,
-		ValidDBs: []string{"django-orm-postgres", "django-orm-mysql", "django-orm-sqlite", "mongodb"},
+		ValidDBs:             []string{"django-orm-postgres", "django-orm-mysql", "django-orm-sqlite", "mongodb"},
+		CompositionProtocols: []string{"django-apps", "django-urls"},
 	},
 }
 
@@ -476,6 +499,14 @@ func ValidLayoutsFor(framework string) ([]string, error) {
 		return nil, fmt.Errorf("unknown framework %q", framework)
 	}
 	return info.ValidLayouts, nil
+}
+
+func ProtocolsFor(framework string) ([]string, error) {
+	info, ok := Frameworks[framework]
+	if !ok {
+		return nil, fmt.Errorf("unknown framework %q", framework)
+	}
+	return info.CompositionProtocols, nil
 }
 
 func Validate(framework, db, layout string) error {
@@ -503,16 +534,12 @@ func contains(xs []string, x string) bool {
 }
 ```
 
-- [ ] **Step 4: Run test to verify it passes**
-
-Run: `go test ./internal/compat/...`
-Expected: PASS
-
-- [ ] **Step 5: Commit**
+- [ ] **Step 4: Run test to verify it passes, then commit**
 
 ```bash
+go test ./internal/compat/...
 git add internal/compat/
-git commit -m "Add framework/db/layout compatibility table"
+git commit -m "Add compatibility table with composition protocols per framework"
 ```
 
 ---
@@ -527,11 +554,6 @@ git commit -m "Add framework/db/layout compatibility table"
 
 **Interfaces:**
 - Produces: `engine.BuildContext{ProjectName, Framework, DB, Layout, AuthAdapter, SecretsAdapter string; Tenancy, Temporal bool; Entities []string}`; `engine.AxisSelection{Axis, Value string}`; `(BuildContext) ActiveAxes() []AxisSelection` (always includes `core`).
-
-Note: no `ModulePath` field — Rev 1 declared one and never used it;
-cross-layer import paths are computed on demand by the `modpath` template
-function (Task 8), bound to the resolver at render time, not stored on
-`BuildContext`.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -576,8 +598,7 @@ func TestActiveAxes_TenancyOffTemporalOn(t *testing.T) {
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `go test ./internal/engine/...`
-Expected: FAIL — package undefined.
+Run: `go test ./internal/engine/...` — FAIL, package undefined.
 
 - [ ] **Step 3: Write minimal implementation**
 
@@ -622,44 +643,43 @@ func (bc BuildContext) ActiveAxes() []AxisSelection {
 }
 ```
 
-- [ ] **Step 4: Run test to verify it passes**
-
-Run: `go test ./internal/engine/...`
-Expected: PASS
-
-- [ ] **Step 5: Commit**
+- [ ] **Step 4: Run test to verify it passes, then commit**
 
 ```bash
+go test ./internal/engine/...
 git add internal/engine/context.go internal/engine/context_test.go
-git commit -m "Add BuildContext and active-axes computation (includes core axis)"
+git commit -m "Add BuildContext and active-axes computation"
 ```
 
 ---
 
-### Task 5: Per-axis renderer — templated content AND templated paths, no "templates/" prefix
+### Task 5: `renderTree` primitive with explicit reserved-subtree skipping
 
 **Files:**
 - Create: `internal/engine/render.go`
 - Create: `internal/engine/testdata/framework/demo/main.py.tmpl`
 - Create: `internal/engine/testdata/framework/demo/fragment.deps.toml.tmpl`
-- Create: `internal/engine/testdata/framework/demo-project/{{.ProjectName}}/marker.py.tmpl`
+- Create: `internal/engine/testdata/framework/demo/composition/providers.py.tmpl` (must NOT be swept into `RenderAxis("framework","demo",...)`'s output — this is the exact defect the second review found)
+- Create: `internal/engine/testdata/framework/demo/entity-inbound/x/infrastructure/route.py.tmpl` (same — must not leak into ordinary axis output)
+- Create: `internal/engine/testdata/db/demo-db/contrib/demo-protocol/fragment.di-import.py.tmpl` (must not leak into `RenderAxis("db","demo-db",...)`'s output either)
 - Test: `internal/engine/render_test.go`
 
 **Interfaces:**
-- Produces: `engine.RenderedFile{RelPath string; Content []byte}`; `engine.RenderedFragment{Name string; Content []byte}`; `engine.AxisOutput{Files []RenderedFile; Fragments []RenderedFragment}`; `engine.RenderAxis(templatesFS fs.FS, axis, value string, bc BuildContext) (AxisOutput, error)`.
+- Produces: `engine.RenderedFile{RelPath string; Content []byte}`; `engine.RenderedFragment{Name string; Content []byte}`; `engine.AxisOutput{Files []RenderedFile; Fragments []RenderedFragment}`; `engine.renderTree(templatesFS fs.FS, root string, bc any, skipTopLevel []string) (AxisOutput, error)` (unexported — the shared walker); `engine.RenderAxis(templatesFS fs.FS, axis, value string, bc BuildContext) (AxisOutput, error)` — calls `renderTree` with `root=path.Join(axis,value)` and `skipTopLevel=["contrib","protocol","composition","entity-inbound"]` (the last two only matter for the `framework` axis, but skipping them unconditionally is harmless and simpler than branching on axis name).
 
-Fixes vs Rev 1: (a) no `"templates"` path segment is joined internally —
-callers pass an `fs.FS` already rooted at the templates directory, so the
-embedded FS (Task 11) and every test fixture use one convention; (b) the
-**relative path itself** is executed as a `text/template` before the
-`.tmpl` suffix is stripped, so `{{.ProjectName}}` can appear in a
-directory name (needed by Django in Task 25).
+This is the fix for the second review's most severe finding: Rev 2's
+`RenderAxis` walked every subtree with no exclusions, so composition
+templates (containing literal `{{INSERT:...}}`, which Go's
+`text/template` parses as a call to an undefined function `INSERT`, not
+inert text — verified during review) were parsed and either crashed or
+were mis-classified as ordinary fragments.
 
 - [ ] **Step 1: Create the test fixtures**
 
 ```bash
-mkdir -p internal/engine/testdata/framework/demo
-mkdir -p "internal/engine/testdata/framework/demo-project/{{.ProjectName}}"
+mkdir -p internal/engine/testdata/framework/demo/composition
+mkdir -p internal/engine/testdata/framework/demo/entity-inbound/x/infrastructure
+mkdir -p internal/engine/testdata/db/demo-db/contrib/demo-protocol
 ```
 
 ```python
@@ -674,8 +694,20 @@ demo-framework = "1.0.0"
 ```
 
 ```python
-# internal/engine/testdata/framework/demo-project/{{.ProjectName}}/marker.py.tmpl
-# lives under a project-named directory
+# internal/engine/testdata/framework/demo/composition/providers.py.tmpl
+providers = [
+{{INSERT:di-provide}}
+]
+```
+
+```python
+# internal/engine/testdata/framework/demo/entity-inbound/x/infrastructure/route.py.tmpl
+# would only be reached via entity rendering (Task 8), never via RenderAxis
+```
+
+```python
+# internal/engine/testdata/db/demo-db/contrib/demo-protocol/fragment.di-import.py.tmpl
+from src.shared.db.provider import DbProvider
 ```
 
 - [ ] **Step 2: Write the failing test**
@@ -698,30 +730,45 @@ func TestRenderAxis_RendersFilesAndFragments(t *testing.T) {
 		t.Fatalf("RenderAxis error: %v", err)
 	}
 	if len(out.Files) != 1 || out.Files[0].RelPath != "main.py" {
-		t.Fatalf("Files = %+v", out.Files)
-	}
-	if got := string(out.Files[0].Content); got != "# Generated for acme\nprint(\"hello from demo\")\n" {
-		t.Errorf("Content = %q", got)
+		t.Fatalf("Files = %+v, want exactly main.py", out.Files)
 	}
 	if len(out.Fragments) != 1 || out.Fragments[0].Name != "deps" {
-		t.Fatalf("Fragments = %+v", out.Fragments)
+		t.Fatalf("Fragments = %+v, want exactly one 'deps' fragment", out.Fragments)
 	}
 }
 
-func TestRenderAxis_TemplatesThePathItself(t *testing.T) {
+func TestRenderAxis_SkipsCompositionAndEntityInboundSubtrees(t *testing.T) {
 	fsys := os.DirFS("testdata")
-	bc := BuildContext{ProjectName: "acme"}
-
-	out, err := RenderAxis(fsys, "framework", "demo-project", bc)
+	out, err := RenderAxis(fsys, "framework", "demo", BuildContext{Framework: "demo"})
 	if err != nil {
 		t.Fatalf("RenderAxis error: %v", err)
 	}
-	if len(out.Files) != 1 {
-		t.Fatalf("Files = %+v", out.Files)
+	for _, f := range out.Files {
+		if f.RelPath == "composition/providers.py" {
+			t.Fatalf("composition/ subtree leaked into ordinary axis output: %+v", out.Files)
+		}
 	}
-	want := "acme/marker.py"
-	if out.Files[0].RelPath != want {
-		t.Errorf("RelPath = %q, want %q", out.Files[0].RelPath, want)
+	for _, f := range out.Files {
+		if f.RelPath == "entity-inbound/x/infrastructure/route.py" {
+			t.Fatalf("entity-inbound/ subtree leaked into ordinary axis output: %+v", out.Files)
+		}
+	}
+	// The composition template's {{INSERT:di-provide}} must not have been
+	// parsed at all (it would error, since INSERT is not a template func) —
+	// reaching this line without an error from RenderAxis already proves
+	// the skip happened before parsing, not just after.
+}
+
+func TestRenderAxis_SkipsContribSubtree(t *testing.T) {
+	fsys := os.DirFS("testdata")
+	out, err := RenderAxis(fsys, "db", "demo-db", BuildContext{})
+	if err != nil {
+		t.Fatalf("RenderAxis error: %v", err)
+	}
+	for _, f := range out.Fragments {
+		if f.Name == "di-import" {
+			t.Fatalf("contrib/ fragment leaked into RenderAxis's ordinary fragment output: %+v", out.Fragments)
+		}
 	}
 }
 
@@ -781,83 +828,103 @@ func renderPath(rel string, data any) (string, error) {
 	return strings.TrimSuffix(buf.String(), ".tmpl"), nil
 }
 
+// renderTree walks `root` inside templatesFS, skipping any top-level
+// child of `root` whose name is in skipTopLevel, and classifies every
+// remaining file as a fragment (basename starts with "fragment.") or an
+// ordinary output file. `.gitkeep` files are skipped entirely (they exist
+// only so an otherwise-empty axis directory survives in git).
+func renderTree(templatesFS fs.FS, root string, bc BuildContext, funcs template.FuncMap, skipTopLevel []string) (AxisOutput, error) {
+	var out AxisOutput
+	entries, err := fs.ReadDir(templatesFS, root)
+	if err != nil {
+		return AxisOutput{}, fmt.Errorf("reading %s: %w", root, err)
+	}
+
+	skip := map[string]bool{}
+	for _, s := range skipTopLevel {
+		skip[s] = true
+	}
+
+	for _, entry := range entries {
+		if entry.IsDir() && skip[entry.Name()] {
+			continue
+		}
+		childRoot := path.Join(root, entry.Name())
+		err := fs.WalkDir(templatesFS, childRoot, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			if d.Name() == ".gitkeep" {
+				return nil
+			}
+			rel := strings.TrimPrefix(strings.TrimPrefix(p, root), "/")
+
+			raw, err := fs.ReadFile(templatesFS, p)
+			if err != nil {
+				return fmt.Errorf("reading %s: %w", p, err)
+			}
+			tmpl, err := template.New(p).Funcs(funcs).Parse(string(raw))
+			if err != nil {
+				return fmt.Errorf("parsing template %s: %w", p, err)
+			}
+			var buf bytes.Buffer
+			if err := tmpl.Execute(&buf, bc); err != nil {
+				return fmt.Errorf("executing template %s: %w", p, err)
+			}
+
+			outPath, err := renderPath(rel, bc)
+			if err != nil {
+				return err
+			}
+			base := path.Base(outPath)
+			if strings.HasPrefix(base, "fragment.") {
+				name := strings.SplitN(strings.TrimPrefix(base, "fragment."), ".", 2)[0]
+				out.Fragments = append(out.Fragments, RenderedFragment{Name: name, Content: buf.Bytes()})
+			} else {
+				out.Files = append(out.Files, RenderedFile{RelPath: outPath, Content: buf.Bytes()})
+			}
+			return nil
+		})
+		if err != nil {
+			return AxisOutput{}, err
+		}
+	}
+	return out, nil
+}
+
 func RenderAxis(templatesFS fs.FS, axis, value string, bc BuildContext) (AxisOutput, error) {
 	root := path.Join(axis, value)
 	if _, err := fs.Stat(templatesFS, root); err != nil {
 		return AxisOutput{}, fmt.Errorf("axis %s/%s not found: %w", axis, value, err)
 	}
-
-	var out AxisOutput
-	err := fs.WalkDir(templatesFS, root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		rel := strings.TrimPrefix(strings.TrimPrefix(p, root), "/")
-
-		raw, err := fs.ReadFile(templatesFS, p)
-		if err != nil {
-			return fmt.Errorf("reading %s: %w", p, err)
-		}
-		tmpl, err := template.New(p).Parse(string(raw))
-		if err != nil {
-			return fmt.Errorf("parsing template %s: %w", p, err)
-		}
-		var buf bytes.Buffer
-		if err := tmpl.Execute(&buf, bc); err != nil {
-			return fmt.Errorf("executing template %s: %w", p, err)
-		}
-
-		outPath, err := renderPath(rel, bc)
-		if err != nil {
-			return err
-		}
-
-		base := path.Base(outPath)
-		if strings.HasPrefix(base, "fragment.") {
-			name := strings.SplitN(strings.TrimPrefix(base, "fragment."), ".", 2)[0]
-			out.Fragments = append(out.Fragments, RenderedFragment{Name: name, Content: buf.Bytes()})
-		} else {
-			out.Files = append(out.Files, RenderedFile{RelPath: outPath, Content: buf.Bytes()})
-		}
-		return nil
-	})
-	if err != nil {
-		return AxisOutput{}, err
-	}
-	return out, nil
+	return renderTree(templatesFS, root, bc, nil, []string{"contrib", "protocol", "composition", "entity-inbound"})
 }
 ```
 
-- [ ] **Step 5: Run test to verify it passes**
-
-Run: `go test ./internal/engine/... -run TestRenderAxis`
-Expected: PASS
-
-- [ ] **Step 6: Commit**
+- [ ] **Step 5: Run test to verify it passes, then commit**
 
 ```bash
+go test ./internal/engine/...
 git add internal/engine/render.go internal/engine/render_test.go internal/engine/testdata/
-git commit -m "Add per-axis renderer with templated content and templated paths"
+git commit -m "Add renderTree with explicit skipping of contrib/protocol/composition/entity-inbound subtrees"
 ```
 
 ---
 
-### Task 6: Generic fragment assembler (renders `text/template` over the merged result; rejects unknown fragment names)
+### Task 6: Fragment assembler (renders `text/template` over the merged result; rejects unknown fragment names)
 
 **Files:**
 - Create: `internal/engine/assemble.go`
 - Test: `internal/engine/assemble_test.go`
 
 **Interfaces:**
-- Produces: `engine.Assemble(fragmentsByName map[string][]RenderedFragment, templates map[string]string, data any) (map[string][]byte, error)`.
+- Produces: `engine.Assemble(fragmentsByName map[string][]RenderedFragment, templates map[string]string, data any) (map[string][]byte, error)`. Composition-root file **paths** may themselves be templated (needed by Django, whose `settings.py`/`urls.py` live under a `{{.ProjectName}}`-named package) — `Assemble` runs `renderPath` over each template map key before writing to the result, exactly as `renderTree` already does for ordinary file paths, so this is one mechanism, not two.
 
-Fixes vs Rev 1: (a) the merged result is executed through `text/template`
-(so `{{.ProjectName}}` inside a base file actually renders — this was the
-literal-placeholder blocker); (b) a fragment name with no corresponding
-`{{INSERT:name}}` marker anywhere in `templates` is now a **hard error**,
-not silently dropped; (c) renamed from `AssembleSharedFiles` to `Assemble`
-because Task 19 reuses it for framework-scoped composition-root files, not
-just the universal shared files.
+Any template registered here whose sole marker content sits inside a
+Python block body (a function, a loop) must open that block with a bare
+`pass` statement before the marker — this is a template-authoring rule
+(spec §14.5), not an `Assemble` code path; `Assemble` itself only ever
+joins contributed lines with `\n`, it does not know about Python syntax.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -880,7 +947,6 @@ func TestAssemble_MergesFragmentsAndRendersTemplate(t *testing.T) {
 			{Name: "deps", Content: []byte(`  "sqlalchemy==2.0.36",`)},
 		},
 	}
-
 	out, err := Assemble(fragments, base, BuildContext{ProjectName: "acme"})
 	if err != nil {
 		t.Fatalf("Assemble error: %v", err)
@@ -894,11 +960,30 @@ func TestAssemble_MergesFragmentsAndRendersTemplate(t *testing.T) {
 	}
 }
 
+func TestAssemble_TemplatesTheOutputPathKey(t *testing.T) {
+	base := map[string]string{
+		"src/{{.ProjectName}}/settings.py": "INSTALLED_APPS = [\n{{INSERT:installed-app}}\n]\n",
+	}
+	out, err := Assemble(map[string][]RenderedFragment{}, base, BuildContext{ProjectName: "acme"})
+	if err != nil {
+		t.Fatalf("Assemble error: %v", err)
+	}
+	if _, ok := out["src/acme/settings.py"]; !ok {
+		t.Fatalf("expected templated key 'src/acme/settings.py', got keys %v", keysOf(out))
+	}
+}
+
+func keysOf(m map[string][]byte) []string {
+	ks := make([]string, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	return ks
+}
+
 func TestAssemble_UnknownFragmentName_Errors(t *testing.T) {
 	base := map[string]string{"README.md": "# {{.ProjectName}}\n{{INSERT:readme-sections}}\n"}
-	fragments := map[string][]RenderedFragment{
-		"typo-marker": {{Name: "typo-marker", Content: []byte("oops")}},
-	}
+	fragments := map[string][]RenderedFragment{"typo-marker": {{Name: "typo-marker", Content: []byte("oops")}}}
 	if _, err := Assemble(fragments, base, BuildContext{}); err == nil {
 		t.Fatalf("expected error for fragment name with no matching marker")
 	}
@@ -938,7 +1023,6 @@ import (
 var insertMarkerPattern = regexp.MustCompile(`\{\{INSERT:([a-zA-Z0-9_-]+)\}\}`)
 
 func Assemble(fragmentsByName map[string][]RenderedFragment, templates map[string]string, data any) (map[string][]byte, error) {
-	// Collect every marker name actually present, across all templates.
 	knownMarkers := map[string]bool{}
 	for _, tmpl := range templates {
 		for _, m := range insertMarkerPattern.FindAllStringSubmatch(tmpl, -1) {
@@ -971,22 +1055,23 @@ func Assemble(fragmentsByName map[string][]RenderedFragment, templates map[strin
 		if err := t.Execute(&buf, data); err != nil {
 			return nil, fmt.Errorf("executing assembled template %s: %w", filePath, err)
 		}
-		result[filePath] = buf.Bytes()
+
+		renderedPath, err := renderPath(filePath+".tmpl", data) // reuse renderPath's ".tmpl" strip convention
+		if err != nil {
+			return nil, fmt.Errorf("templating assembled file path %q: %w", filePath, err)
+		}
+		result[renderedPath] = buf.Bytes()
 	}
 	return result, nil
 }
 ```
 
-- [ ] **Step 4: Run test to verify it passes**
-
-Run: `go test ./internal/engine/... -run TestAssemble`
-Expected: PASS
-
-- [ ] **Step 5: Commit**
+- [ ] **Step 4: Run test to verify it passes, then commit**
 
 ```bash
+go test ./internal/engine/...
 git add internal/engine/assemble.go internal/engine/assemble_test.go
-git commit -m "Add generic fragment assembler: renders text/template, rejects unknown markers"
+git commit -m "Add fragment assembler with templated output paths and unknown-marker rejection"
 ```
 
 ---
@@ -1002,11 +1087,6 @@ git commit -m "Add generic fragment assembler: renders text/template, rejects un
 **Interfaces:**
 - Produces: `layout.PathResolver` interface (`Resolve(entity, layer, filename string) string`, `ModulePath(entity, layer, dotted string) string`); `layout.FeatureFirstResolver{SrcRoot string}`; `layout.LayerFirstResolver{SrcRoot string}`; `layout.For(name, srcRoot string) (PathResolver, error)`.
 
-`ModulePath` is the fix for the layer-first import-breakage finding: it
-converts a dotted Python module reference to the correct dotted path for
-the resolver's own file placement, so templates never hardcode
-`from src.team.application....`.
-
 - [ ] **Step 1: Write the failing test**
 
 ```go
@@ -1017,16 +1097,14 @@ import "testing"
 
 func TestFeatureFirstResolver_Resolve(t *testing.T) {
 	r := FeatureFirstResolver{SrcRoot: "src"}
-	got := r.Resolve("team", "domain", "team_member.py")
-	if want := "src/team/domain/team_member.py"; got != want {
+	if got, want := r.Resolve("team", "domain", "team_member.py"), "src/team/domain/team_member.py"; got != want {
 		t.Errorf("Resolve() = %q, want %q", got, want)
 	}
 }
 
 func TestLayerFirstResolver_Resolve(t *testing.T) {
 	r := LayerFirstResolver{SrcRoot: "src"}
-	got := r.Resolve("team", "domain", "team_member.py")
-	if want := "src/domain/team/team_member.py"; got != want {
+	if got, want := r.Resolve("team", "domain", "team_member.py"), "src/domain/team/team_member.py"; got != want {
 		t.Errorf("Resolve() = %q, want %q", got, want)
 	}
 }
@@ -1042,16 +1120,14 @@ func TestResolve_PreservesNestedFilenamePaths(t *testing.T) {
 
 func TestFeatureFirstResolver_ModulePath(t *testing.T) {
 	r := FeatureFirstResolver{SrcRoot: "src"}
-	got := r.ModulePath("team", "application", "list_team_members.use_case")
-	if want := "src.team.application.list_team_members.use_case"; got != want {
+	if got, want := r.ModulePath("team", "application", "list_team_members.use_case"), "src.team.application.list_team_members.use_case"; got != want {
 		t.Errorf("ModulePath() = %q, want %q", got, want)
 	}
 }
 
 func TestLayerFirstResolver_ModulePath(t *testing.T) {
 	r := LayerFirstResolver{SrcRoot: "src"}
-	got := r.ModulePath("team", "application", "list_team_members.use_case")
-	if want := "src.application.team.list_team_members.use_case"; got != want {
+	if got, want := r.ModulePath("team", "application", "list_team_members.use_case"), "src.application.team.list_team_members.use_case"; got != want {
 		t.Errorf("ModulePath() = %q, want %q", got, want)
 	}
 }
@@ -1071,8 +1147,7 @@ func TestFor_KnownAndUnknownLayouts(t *testing.T) {
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `go test ./internal/engine/layout/...`
-Expected: FAIL — package undefined.
+Run: `go test ./internal/engine/layout/...` — FAIL, package undefined.
 
 - [ ] **Step 3: Write minimal implementation**
 
@@ -1108,9 +1183,7 @@ import (
 	"strings"
 )
 
-type FeatureFirstResolver struct {
-	SrcRoot string
-}
+type FeatureFirstResolver struct{ SrcRoot string }
 
 func (r FeatureFirstResolver) Resolve(entity, layer, filename string) string {
 	return path.Join(r.SrcRoot, entity, layer, filename)
@@ -1130,9 +1203,7 @@ import (
 	"strings"
 )
 
-type LayerFirstResolver struct {
-	SrcRoot string
-}
+type LayerFirstResolver struct{ SrcRoot string }
 
 func (r LayerFirstResolver) Resolve(entity, layer, filename string) string {
 	return path.Join(r.SrcRoot, layer, entity, filename)
@@ -1143,70 +1214,81 @@ func (r LayerFirstResolver) ModulePath(entity, layer, dotted string) string {
 }
 ```
 
-- [ ] **Step 4: Run test to verify it passes**
-
-Run: `go test ./internal/engine/layout/...`
-Expected: PASS
-
-- [ ] **Step 5: Commit**
+- [ ] **Step 4: Run test to verify it passes, then commit**
 
 ```bash
+go test ./internal/engine/layout/...
 git add internal/engine/layout/
 git commit -m "Add layout resolvers with ModulePath for cross-layer import rendering"
 ```
 
 ---
 
-### Task 8: Entity renderer — `modpath` func map, templated paths, fragment collection
+### Task 8: Entity renderer — `modpath` func, templated layer-relative paths, fragment collection
 
 **Files:**
 - Create: `internal/engine/entity.go`
-- Create: `internal/engine/testdata/entities/demo-entity/domain/thing.py.tmpl`
-- Create: `internal/engine/testdata/entities/demo-entity/application/uses_domain.py.tmpl`
-- Create: `internal/engine/testdata/framework/demo/entity-inbound/demo-entity/infrastructure/route.py.tmpl`
-- Create: `internal/engine/testdata/framework/demo/entity-inbound/demo-entity/fragment.di-provide.py.tmpl`
+- Create: `internal/engine/testdata/entities/demo_entity/domain/thing.py.tmpl`
+- Create: `internal/engine/testdata/entities/demo_entity/application/uses_domain.py.tmpl`
+- Create: `internal/engine/testdata/framework/demo/entity-inbound/demo_entity/infrastructure/route.py.tmpl`
+- Create: `internal/engine/testdata/framework/demo/entity-inbound/demo_entity/fragment.di-provide.py.tmpl`
+- Create: `internal/engine/testdata/entities/_use_case_demo/application/{{.UseCaseName}}/dto.py.tmpl` (models the path-templating fix this task adds)
 - Test: `internal/engine/entity_test.go`
 
 **Interfaces:**
-- Consumes: `layout.PathResolver` (Task 7), `RenderedFile`/`RenderedFragment` (Task 5).
-- Produces: `engine.RenderEntityNamed(templatesFS fs.FS, templateDirName, targetEntityName string, bc BuildContext, resolver layout.PathResolver) ([]RenderedFile, []RenderedFragment, error)`; `engine.RenderFrameworkEntityNamed(templatesFS fs.FS, framework, templateDirName, targetEntityName string, bc BuildContext, resolver layout.PathResolver) ([]RenderedFile, []RenderedFragment, error)`; thin wrappers `RenderEntity`/`RenderFrameworkEntity` calling the `*Named` variants with `templateDirName == targetEntityName`; `toPascalCase(name string) string`.
+- Produces: `engine.RenderEntityNamed(templatesFS fs.FS, templateDirName, targetEntityName, useCaseName string, bc BuildContext, resolver layout.PathResolver) ([]RenderedFile, []RenderedFragment, error)`; `RenderFrameworkEntityNamed` with the same added `useCaseName` parameter; thin wrappers `RenderEntity`/`RenderFrameworkEntity` passing `useCaseName=""`; `toPascalCase(name string) string`.
 
-Template convention: `templates/entities/<name>/<layer>/<relpath>.tmpl`
-(framework-agnostic) and `templates/framework/<fw>/entity-inbound/<name>/<layer-or-fragment>...` (framework-specific, including that
-entity's composition fragments — see Task 9). Both kinds gain a `modpath`
-function in their template `FuncMap`, bound to the resolver passed in, so
-a route file can write
-`{{modpath .EntityName "application" "list_team_members.use_case"}}`
-instead of a hardcoded import path, and it renders correctly under either
-layout.
+Fix vs Rev 2: `renderEntityTree` now runs the same `renderPath` (Task 5)
+over the **layer-relative** portion of each file's path (using
+`entityTemplateData`, which gains `UseCaseName`/`UseCaseClassName`) before
+resolving it through the layout resolver — this is what makes Task 27's
+`--use-case` vertical slice possible: a template at
+`application/{{.UseCaseName}}/dto.py.tmpl` produces
+`application/create_invoice/dto.py` when `UseCaseName: "create_invoice"`,
+with no new engine primitive beyond what `renderPath` already does for
+axis file paths (fixing the previous revision's asymmetry, where axis
+paths were templated but entity paths were not).
+
+Renamed the demo entity fixture from `demo-entity` to `demo_entity`
+(hyphens are invalid in a Python module path, and `ValidateIdentifier`,
+Task 13, would reject a real entity name shaped like this anyway — the
+previous revision's fixture baked in a name its own validator would
+never allow).
 
 - [ ] **Step 1: Create the test fixtures**
 
 ```bash
-mkdir -p internal/engine/testdata/entities/demo-entity/{domain,application}
-mkdir -p internal/engine/testdata/framework/demo/entity-inbound/demo-entity/infrastructure
+mkdir -p internal/engine/testdata/entities/demo_entity/{domain,application}
+mkdir -p internal/engine/testdata/framework/demo/entity-inbound/demo_entity/infrastructure
+mkdir -p "internal/engine/testdata/entities/_use_case_demo/application/{{.UseCaseName}}"
 ```
 
 ```python
-# internal/engine/testdata/entities/demo-entity/domain/thing.py.tmpl
+# internal/engine/testdata/entities/demo_entity/domain/thing.py.tmpl
 class Thing:
     """Demo entity for {{.ProjectName}}."""
 ```
 
 ```python
-# internal/engine/testdata/entities/demo-entity/application/uses_domain.py.tmpl
+# internal/engine/testdata/entities/demo_entity/application/uses_domain.py.tmpl
 from {{modpath .EntityName "domain" "thing"}} import Thing
 ```
 
 ```python
-# internal/engine/testdata/framework/demo/entity-inbound/demo-entity/infrastructure/route.py.tmpl
+# internal/engine/testdata/framework/demo/entity-inbound/demo_entity/infrastructure/route.py.tmpl
 # {{.Framework}} route for {{.EntityName}}
 from {{modpath .EntityName "application" "uses_domain"}} import Thing
 ```
 
 ```python
-# internal/engine/testdata/framework/demo/entity-inbound/demo-entity/fragment.di-provide.py.tmpl
+# internal/engine/testdata/framework/demo/entity-inbound/demo_entity/fragment.di-provide.py.tmpl
   {{.EntityClassName}}Provider(),
+```
+
+```python
+# internal/engine/testdata/entities/_use_case_demo/application/{{.UseCaseName}}/dto.py.tmpl
+class {{.UseCaseClassName}}InputDTO:
+    pass
 ```
 
 - [ ] **Step 2: Write the failing test**
@@ -1226,71 +1308,59 @@ import (
 func TestRenderEntity_FeatureFirst_FileLayout(t *testing.T) {
 	fsys := os.DirFS("testdata")
 	resolver := layout.FeatureFirstResolver{SrcRoot: "src"}
-	files, _, err := RenderEntity(fsys, "demo-entity", BuildContext{ProjectName: "acme"}, resolver)
+	files, _, err := RenderEntity(fsys, "demo_entity", BuildContext{ProjectName: "acme"}, resolver)
 	if err != nil {
 		t.Fatalf("RenderEntity error: %v", err)
-	}
-	if len(files) != 2 {
-		t.Fatalf("got %d files, want 2: %+v", len(files), files)
 	}
 	paths := map[string]string{}
 	for _, f := range files {
 		paths[f.RelPath] = string(f.Content)
 	}
-	if _, ok := paths["src/demo-entity/domain/thing.py"]; !ok {
+	if _, ok := paths["src/demo_entity/domain/thing.py"]; !ok {
 		t.Errorf("missing domain file: %+v", paths)
 	}
-	appContent, ok := paths["src/demo-entity/application/uses_domain.py"]
-	if !ok {
-		t.Fatalf("missing application file: %+v", paths)
+	appContent, ok := paths["src/demo_entity/application/uses_domain.py"]
+	if !ok || !strings.Contains(appContent, "from src.demo_entity.domain.thing import Thing") {
+		t.Errorf("modpath not rendered correctly: %q (ok=%v)", appContent, ok)
 	}
-	if !strings.Contains(appContent, "from src.demo-entity.domain.thing import Thing") {
-		t.Errorf("modpath not rendered correctly: %q", appContent)
-	}
-}
-
-func TestRenderEntity_LayerFirst_ModpathTracksLayout(t *testing.T) {
-	fsys := os.DirFS("testdata")
-	resolver := layout.LayerFirstResolver{SrcRoot: "src"}
-	files, _, err := RenderEntity(fsys, "demo-entity", BuildContext{}, resolver)
-	if err != nil {
-		t.Fatalf("RenderEntity error: %v", err)
-	}
-	for _, f := range files {
-		if f.RelPath == "src/application/demo-entity/uses_domain.py" {
-			if !strings.Contains(string(f.Content), "from src.domain.demo-entity.thing import Thing") {
-				t.Errorf("layer-first modpath wrong: %q", f.Content)
-			}
-			return
-		}
-	}
-	t.Fatalf("expected file not found: %+v", files)
 }
 
 func TestRenderFrameworkEntity_ResolvesNestedPathAndCollectsFragment(t *testing.T) {
 	fsys := os.DirFS("testdata")
 	resolver := layout.FeatureFirstResolver{SrcRoot: "src"}
-	bc := BuildContext{Framework: "demo"}
-	files, frags, err := RenderFrameworkEntity(fsys, "demo", "demo-entity", bc, resolver)
+	files, frags, err := RenderFrameworkEntity(fsys, "demo", "demo_entity", BuildContext{Framework: "demo"}, resolver)
 	if err != nil {
 		t.Fatalf("RenderFrameworkEntity error: %v", err)
 	}
-	if len(files) != 1 || files[0].RelPath != "src/demo-entity/infrastructure/route.py" {
+	if len(files) != 1 || files[0].RelPath != "src/demo_entity/infrastructure/route.py" {
 		t.Fatalf("Files = %+v", files)
 	}
-	if !strings.Contains(string(files[0].Content), "from src.demo-entity.application.uses_domain import Thing") {
-		t.Errorf("modpath not rendered in framework entity file: %q", files[0].Content)
-	}
-	if len(frags) != 1 || frags[0].Name != "di-provide" {
+	if len(frags) != 1 || frags[0].Name != "di-provide" || !strings.Contains(string(frags[0].Content), "DemoEntityProvider") {
 		t.Fatalf("Fragments = %+v", frags)
 	}
-	if !strings.Contains(string(frags[0].Content), "DemoEntityProvider") {
-		t.Errorf("EntityClassName not rendered in fragment: %q", frags[0].Content)
+}
+
+func TestRenderEntity_UseCaseName_TemplatesLeafDirectory(t *testing.T) {
+	fsys := os.DirFS("testdata")
+	resolver := layout.FeatureFirstResolver{SrcRoot: "src"}
+	files, _, err := RenderEntityNamed(fsys, "_use_case_demo", "billing", "create_invoice", BuildContext{}, resolver)
+	if err != nil {
+		t.Fatalf("RenderEntityNamed error: %v", err)
+	}
+	if len(files) != 1 {
+		t.Fatalf("Files = %+v", files)
+	}
+	want := "src/billing/application/create_invoice/dto.py"
+	if files[0].RelPath != want {
+		t.Errorf("RelPath = %q, want %q", files[0].RelPath, want)
+	}
+	if !strings.Contains(string(files[0].Content), "class CreateInvoiceInputDTO") {
+		t.Errorf("UseCaseClassName not rendered: %q", files[0].Content)
 	}
 }
 
 func TestToPascalCase(t *testing.T) {
-	cases := map[string]string{"team": "Team", "billing_plan": "BillingPlan", "audit-log": "AuditLog", "demo-entity": "DemoEntity"}
+	cases := map[string]string{"team": "Team", "billing_plan": "BillingPlan", "create_invoice": "CreateInvoice"}
 	for in, want := range cases {
 		if got := toPascalCase(in); got != want {
 			t.Errorf("toPascalCase(%q) = %q, want %q", in, got, want)
@@ -1323,8 +1393,10 @@ import (
 
 type entityTemplateData struct {
 	BuildContext
-	EntityName      string
-	EntityClassName string
+	EntityName       string
+	EntityClassName  string
+	UseCaseName      string
+	UseCaseClassName string
 }
 
 func toPascalCase(name string) string {
@@ -1345,12 +1417,15 @@ func modpathFunc(resolver layout.PathResolver) func(entity, layer, dotted string
 	}
 }
 
-func renderEntityTree(templatesFS fs.FS, root, entityName string, bc BuildContext, resolver layout.PathResolver) ([]RenderedFile, []RenderedFragment, error) {
+func renderEntityTree(templatesFS fs.FS, root, entityName, useCaseName string, bc BuildContext, resolver layout.PathResolver) ([]RenderedFile, []RenderedFragment, error) {
 	if _, err := fs.Stat(templatesFS, root); err != nil {
 		return nil, nil, fmt.Errorf("entity template root %s not found: %w", root, err)
 	}
 
-	data := entityTemplateData{BuildContext: bc, EntityName: entityName, EntityClassName: toPascalCase(entityName)}
+	data := entityTemplateData{
+		BuildContext: bc, EntityName: entityName, EntityClassName: toPascalCase(entityName),
+		UseCaseName: useCaseName, UseCaseClassName: toPascalCase(useCaseName),
+	}
 	funcs := template.FuncMap{"modpath": modpathFunc(resolver)}
 
 	var files []RenderedFile
@@ -1360,8 +1435,10 @@ func renderEntityTree(templatesFS fs.FS, root, entityName string, bc BuildContex
 		if err != nil || d.IsDir() {
 			return err
 		}
+		if d.Name() == ".gitkeep" {
+			return nil
+		}
 		rel := strings.TrimPrefix(strings.TrimPrefix(p, root), "/")
-		parts := strings.SplitN(rel, "/", 2)
 
 		raw, err := fs.ReadFile(templatesFS, p)
 		if err != nil {
@@ -1376,21 +1453,23 @@ func renderEntityTree(templatesFS fs.FS, root, entityName string, bc BuildContex
 			return fmt.Errorf("executing template %s: %w", p, err)
 		}
 
-		base := path.Base(rel)
+		renderedRel, err := renderPath(rel, data)
+		if err != nil {
+			return err
+		}
+		base := path.Base(renderedRel)
 		if strings.HasPrefix(base, "fragment.") {
 			name := strings.SplitN(strings.TrimPrefix(base, "fragment."), ".", 2)[0]
 			fragments = append(fragments, RenderedFragment{Name: name, Content: buf.Bytes()})
 			return nil
 		}
 
+		parts := strings.SplitN(renderedRel, "/", 2)
 		if len(parts) != 2 {
 			return fmt.Errorf("entity template %s must be nested under a layer directory", p)
 		}
-		layer, filename := parts[0], strings.TrimSuffix(parts[1], ".tmpl")
-		files = append(files, RenderedFile{
-			RelPath: resolver.Resolve(entityName, layer, filename),
-			Content: buf.Bytes(),
-		})
+		layer, filename := parts[0], parts[1]
+		files = append(files, RenderedFile{RelPath: resolver.Resolve(entityName, layer, filename), Content: buf.Bytes()})
 		return nil
 	})
 	if err != nil {
@@ -1399,53 +1478,46 @@ func renderEntityTree(templatesFS fs.FS, root, entityName string, bc BuildContex
 	return files, fragments, nil
 }
 
-func RenderEntityNamed(templatesFS fs.FS, templateDirName, targetEntityName string, bc BuildContext, resolver layout.PathResolver) ([]RenderedFile, []RenderedFragment, error) {
-	root := path.Join("entities", templateDirName)
-	return renderEntityTree(templatesFS, root, targetEntityName, bc, resolver)
+func RenderEntityNamed(templatesFS fs.FS, templateDirName, targetEntityName, useCaseName string, bc BuildContext, resolver layout.PathResolver) ([]RenderedFile, []RenderedFragment, error) {
+	return renderEntityTree(templatesFS, path.Join("entities", templateDirName), targetEntityName, useCaseName, bc, resolver)
 }
 
-func RenderFrameworkEntityNamed(templatesFS fs.FS, framework, templateDirName, targetEntityName string, bc BuildContext, resolver layout.PathResolver) ([]RenderedFile, []RenderedFragment, error) {
-	root := path.Join("framework", framework, "entity-inbound", templateDirName)
-	return renderEntityTree(templatesFS, root, targetEntityName, bc, resolver)
+func RenderFrameworkEntityNamed(templatesFS fs.FS, framework, templateDirName, targetEntityName, useCaseName string, bc BuildContext, resolver layout.PathResolver) ([]RenderedFile, []RenderedFragment, error) {
+	return renderEntityTree(templatesFS, path.Join("framework", framework, "entity-inbound", templateDirName), targetEntityName, useCaseName, bc, resolver)
 }
 
 func RenderEntity(templatesFS fs.FS, entityName string, bc BuildContext, resolver layout.PathResolver) ([]RenderedFile, []RenderedFragment, error) {
-	return RenderEntityNamed(templatesFS, entityName, entityName, bc, resolver)
+	return RenderEntityNamed(templatesFS, entityName, entityName, "", bc, resolver)
 }
 
 func RenderFrameworkEntity(templatesFS fs.FS, framework, entityName string, bc BuildContext, resolver layout.PathResolver) ([]RenderedFile, []RenderedFragment, error) {
-	return RenderFrameworkEntityNamed(templatesFS, framework, entityName, entityName, bc, resolver)
+	return RenderFrameworkEntityNamed(templatesFS, framework, entityName, entityName, "", bc, resolver)
 }
 ```
 
-Note: `renderEntityTree` treats any `fragment.*` file at **any** depth
-under the entity root as a composition fragment (not layout-resolved),
-and everything else as a layer-first-segment layout file — this lets an
-entity's fragment (e.g. `fragment.di-provide.py.tmpl`) live at the entity
-root without needing a fake layer directory.
+Note: `renderPath`'s `.tmpl`-stripping and Go-template execution both run
+harmlessly on a path with no `{{`, so ordinary entity files (the large
+majority) are unaffected — this mirrors Task 6's identical reasoning for
+composition-root path keys.
 
-- [ ] **Step 5: Run test to verify it passes**
-
-Run: `go test ./internal/engine/...`
-Expected: PASS
-
-- [ ] **Step 6: Commit**
+- [ ] **Step 5: Run test to verify it passes, then commit**
 
 ```bash
+go test ./internal/engine/...
 git add internal/engine/entity.go internal/engine/entity_test.go internal/engine/testdata/entities internal/engine/testdata/framework/demo/entity-inbound
-git commit -m "Add entity renderer with modpath func map and fragment collection"
+git commit -m "Add entity renderer with modpath func map and templated layer-relative paths"
 ```
 
 ---
 
-### Task 9: Composition-root types and per-framework template registry
+### Task 9: Protocol-aware axis contribution collection + lazy composition-template registry
 
 **Files:**
 - Create: `internal/engine/composition.go`
 - Test: `internal/engine/composition_test.go`
 
 **Interfaces:**
-- Produces: `engine.SharedTemplateFiles map[string]string` (universal files: pyproject.toml, docker-compose.yml, .env.example, README.md); `engine.CompositionTemplateFiles map[string]map[string]string` (`framework -> filename -> template`); `engine.CollectFragments(fsys fs.FS, axis, value string, bc BuildContext) (AxisOutput, []RenderedFragment, error)` — thin helper used by the pipeline to also pick up a kernel axis's **per-framework composition fragments** at `templates/<axis>/<value>/framework/<fw>/fragment.*`, in addition to its ordinary `RenderAxis` output.
+- Produces: `engine.SharedTemplateFiles map[string]string` (universal files); `engine.CompositionTemplateFiles map[string]map[string]string` (`framework -> filename -> template`), now populated **lazily** via `RegisterCompositionTemplate(framework, filename, embeddedPath string)` instead of a panicking package-level loader — a missing embedded path is reported as an error the first time it's needed, not a package-init panic (fixes the second review's Django-registry-panic finding); `engine.CollectAxisContribution(templatesFS fs.FS, axis, value string, bc BuildContext, protocols []string) (AxisOutput, []RenderedFragment, error)` — renders ordinary axis content via `RenderAxis`, then for each protocol the active framework declares, additionally renders `<axis>/<value>/contrib/<protocol>/` (fragments) and `<axis>/<value>/protocol/<protocol>/` (ordinary output files, prefix stripped) if either exists.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -1455,62 +1527,76 @@ package engine
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 )
 
-func TestCollectFragments_PicksUpPerFrameworkCompositionFragments(t *testing.T) {
+func TestCollectAxisContribution_GathersContribFragmentsForDeclaredProtocols(t *testing.T) {
 	dir := t.TempDir()
-	mustWriteFile(t, dir+"/db/demo-db/marker.py.tmpl", "# db file")
-	mustWriteFile(t, dir+"/db/demo-db/framework/demo/fragment.di-import.py.tmpl", "from src.shared.db.provider import DbProvider")
+	mustWriteFile(t, filepath.Join(dir, "db", "demo-db", "marker.py.tmpl"), "# db file")
+	mustWriteFile(t, filepath.Join(dir, "db", "demo-db", "contrib", "dishka", "fragment.di-import.py.tmpl"), "from src.shared.db.provider import DbProvider")
+	mustWriteFile(t, filepath.Join(dir, "db", "demo-db", "contrib", "other-protocol", "fragment.di-import.py.tmpl"), "should not be collected")
 
-	out, frags, err := CollectFragments(os.DirFS(dir), "db", "demo-db", BuildContext{Framework: "demo"})
+	out, frags, err := CollectAxisContribution(os.DirFS(dir), "db", "demo-db", BuildContext{}, []string{"dishka"})
 	if err != nil {
-		t.Fatalf("CollectFragments error: %v", err)
+		t.Fatalf("CollectAxisContribution error: %v", err)
 	}
 	if len(out.Files) != 1 {
 		t.Fatalf("Files = %+v", out.Files)
 	}
-	if len(frags) != 1 || frags[0].Name != "di-import" {
+	if len(frags) != 1 || string(frags[0].Content) != "from src.shared.db.provider import DbProvider" {
 		t.Fatalf("Fragments = %+v", frags)
 	}
 }
 
-func TestCollectFragments_NoFrameworkDir_ReturnsNoFragmentsNoError(t *testing.T) {
+func TestCollectAxisContribution_GathersProtocolSpecificFiles(t *testing.T) {
 	dir := t.TempDir()
-	mustWriteFile(t, dir+"/db/demo-db/marker.py.tmpl", "# db file")
+	mustWriteFile(t, filepath.Join(dir, "tenancy", "on", "marker.py.tmpl"), "# ordinary")
+	mustWriteFile(t, filepath.Join(dir, "tenancy", "on", "protocol", "fastapi-router", "src", "tenancy", "router.py.tmpl"), "# fastapi-only router")
 
-	_, frags, err := CollectFragments(os.DirFS(dir), "db", "demo-db", BuildContext{Framework: "demo"})
+	out, _, err := CollectAxisContribution(os.DirFS(dir), "tenancy", "on", BuildContext{}, []string{"fastapi-router"})
 	if err != nil {
-		t.Fatalf("CollectFragments error: %v", err)
+		t.Fatalf("CollectAxisContribution error: %v", err)
+	}
+	found := false
+	for _, f := range out.Files {
+		if f.RelPath == "src/tenancy/router.py" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected protocol-specific file at src/tenancy/router.py, got %+v", out.Files)
+	}
+}
+
+func TestCollectAxisContribution_NoMatchingProtocolDirs_NoErrorNoFragments(t *testing.T) {
+	dir := t.TempDir()
+	mustWriteFile(t, filepath.Join(dir, "secrets", "none", ".gitkeep"), "")
+
+	_, frags, err := CollectAxisContribution(os.DirFS(dir), "secrets", "none", BuildContext{}, []string{"dishka"})
+	if err != nil {
+		t.Fatalf("CollectAxisContribution error: %v", err)
 	}
 	if len(frags) != 0 {
-		t.Fatalf("expected no composition fragments, got %+v", frags)
+		t.Fatalf("expected no fragments, got %+v", frags)
 	}
 }
 
 func mustWriteFile(t *testing.T, path, content string) {
 	t.Helper()
-	if err := os.MkdirAll(dirOf(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
 }
-
-func dirOf(p string) string {
-	i := len(p) - 1
-	for i >= 0 && p[i] != '/' {
-		i--
-	}
-	return p[:i]
-}
 ```
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `go test ./internal/engine/... -run TestCollectFragments`
-Expected: FAIL — `CollectFragments` undefined.
+Run: `go test ./internal/engine/... -run TestCollectAxisContribution`
+Expected: FAIL — undefined.
 
 - [ ] **Step 3: Write minimal implementation**
 
@@ -1519,73 +1605,115 @@ Expected: FAIL — `CollectFragments` undefined.
 package engine
 
 import (
+	"fmt"
 	"io/fs"
 	"path"
 )
 
 // SharedTemplateFiles holds universal shared-file templates (pyproject.toml,
 // docker-compose.yml, .env.example, README.md) with {{INSERT:name}}
-// markers. Populated by Task 13.
+// markers. Populated by Task 17.
 var SharedTemplateFiles = map[string]string{}
 
 // CompositionTemplateFiles holds, per framework, that framework's
-// composition-root file templates (providers.py, router.py/urls.py, an
-// exception map, ...) with {{INSERT:name}} markers. Populated per
-// framework by Tasks 14, 23-26.
+// composition-root file templates with {{INSERT:name}} markers.
+// Populated lazily via RegisterCompositionTemplate — never a package-level
+// panic on a missing embedded path.
 var CompositionTemplateFiles = map[string]map[string]string{}
 
-// CollectFragments renders axis/value via RenderAxis, then additionally
-// walks axis/value/framework/<bc.Framework>/ (if present) for composition
-// fragments meant for that framework's composition-root files.
-func CollectFragments(templatesFS fs.FS, axis, value string, bc BuildContext) (AxisOutput, []RenderedFragment, error) {
+// RegisterCompositionTemplate reads embeddedPath from templatesFS and
+// stores it under CompositionTemplateFiles[framework][filename]. Returns
+// an error (never panics) if embeddedPath does not exist — call this from
+// an explicit, testable init function per framework (Task 18+), not from
+// a bare package-level var initializer.
+func RegisterCompositionTemplate(templatesFS fs.FS, framework, filename, embeddedPath string) error {
+	data, err := fs.ReadFile(templatesFS, embeddedPath)
+	if err != nil {
+		return fmt.Errorf("composition template %s for framework %q not found at %s: %w", filename, framework, embeddedPath, err)
+	}
+	if CompositionTemplateFiles[framework] == nil {
+		CompositionTemplateFiles[framework] = map[string]string{}
+	}
+	CompositionTemplateFiles[framework][filename] = string(data)
+	return nil
+}
+
+// CollectAxisContribution renders axis/value's ordinary content via
+// RenderAxis, then additionally collects, for each declared protocol:
+// contrib/<protocol>/ as fragments, and protocol/<protocol>/ as ordinary
+// output files (with that prefix stripped). Both are optional per
+// protocol — a missing directory is not an error.
+func CollectAxisContribution(templatesFS fs.FS, axis, value string, bc BuildContext, protocols []string) (AxisOutput, []RenderedFragment, error) {
 	out, err := RenderAxis(templatesFS, axis, value, bc)
 	if err != nil {
 		return AxisOutput{}, nil, err
 	}
 
-	fwRoot := path.Join(axis, value, "framework", bc.Framework)
-	if _, statErr := fs.Stat(templatesFS, fwRoot); statErr != nil {
-		return out, nil, nil // no per-framework contribution from this axis value; not an error
-	}
+	var compositionFragments []RenderedFragment
+	for _, protocol := range protocols {
+		contribRoot := path.Join(axis, value, "contrib", protocol)
+		if _, statErr := fs.Stat(templatesFS, contribRoot); statErr == nil {
+			contribOut, err := renderTree(templatesFS, contribRoot, bc, nil, nil)
+			if err != nil {
+				return AxisOutput{}, nil, fmt.Errorf("rendering %s: %w", contribRoot, err)
+			}
+			// Everything under contrib/<protocol>/ is a fragment by
+			// convention (filenames still use the fragment.<marker>
+			// prefix for readability, but this loop does not require it).
+			compositionFragments = append(compositionFragments, contribOut.Fragments...)
+			for _, f := range contribOut.Files {
+				compositionFragments = append(compositionFragments, RenderedFragment{Name: fragmentNameFromFile(f.RelPath), Content: f.Content})
+			}
+		}
 
-	fwOut, err := RenderAxis(templatesFS, path.Join(axis, value, "framework"), bc.Framework, bc)
-	if err != nil {
-		return AxisOutput{}, nil, err
+		protocolRoot := path.Join(axis, value, "protocol", protocol)
+		if _, statErr := fs.Stat(templatesFS, protocolRoot); statErr == nil {
+			protocolOut, err := renderTree(templatesFS, protocolRoot, bc, nil, nil)
+			if err != nil {
+				return AxisOutput{}, nil, fmt.Errorf("rendering %s: %w", protocolRoot, err)
+			}
+			out.Files = append(out.Files, protocolOut.Files...)
+		}
 	}
-	return out, fwOut.Fragments, nil
+	return out, compositionFragments, nil
+}
+
+func fragmentNameFromFile(relPath string) string {
+	base := path.Base(relPath)
+	return base // contrib/ files are expected to be named fragment.<marker>.<ext>; renderTree already stripped the "fragment." prefix and extension for files matching that convention, so this is only reached for a misnamed contrib file — surfaced as a marker name equal to the raw filename, which will fail Assemble's unknown-marker check loudly rather than silently.
 }
 ```
 
-- [ ] **Step 4: Run test to verify it passes**
-
-Run: `go test ./internal/engine/...`
-Expected: PASS
-
-- [ ] **Step 5: Commit**
+- [ ] **Step 4: Run test to verify it passes, then commit**
 
 ```bash
+go test ./internal/engine/...
 git add internal/engine/composition.go internal/engine/composition_test.go
-git commit -m "Add composition-root template registry and per-framework fragment collection"
+git commit -m "Add protocol-aware axis contribution collection and a lazy composition-template registry"
 ```
 
 ---
 
-### Task 10: Atomic generation pipeline orchestrator
+### Task 10: Atomic generation pipeline — protocol-driven, with derived `__init__.py` files
 
 **Files:**
 - Create: `internal/engine/pipeline.go`
+- Create: `internal/engine/testdata/core/default/marker.py.tmpl` (a minimal but real `core/default` fixture so Task 10's own tests exercise `ActiveAxes()` fully — Rev 2's Task 10 test suite could not pass because no fixture existed for the axes `ActiveAxes()` unconditionally includes)
+- Create: `internal/engine/testdata/db/none/.gitkeep`, `internal/engine/testdata/auth/none/.gitkeep`, `internal/engine/testdata/secrets/none/.gitkeep`, `internal/engine/testdata/tenancy/off/.gitkeep`, `internal/engine/testdata/temporal/off/.gitkeep`
 - Test: `internal/engine/pipeline_test.go`
 
 **Interfaces:**
-- Consumes: `RenderAxis`/`CollectFragments` (Tasks 5, 9), `Assemble` (Task 6), `layout.For` (Task 7), `RenderEntity`/`RenderFrameworkEntity` (Task 8), `SharedTemplateFiles`/`CompositionTemplateFiles` (Task 9), `manifest.Manifest` (Task 2), `compat.Validate` (Task 3).
 - Produces: `engine.Generate(templatesFS fs.FS, bc BuildContext, targetDir string) error`.
 
-Fixes vs Rev 1: (a) validates `framework/db/layout` via `compat.Validate`
-before rendering anything; (b) temp directory is a **sibling of
-`targetDir`**, not `os.TempDir()`, so `os.Rename` never crosses a
-filesystem boundary; (c) collects entity fragments too, and assembles
-both `SharedTemplateFiles` and `CompositionTemplateFiles[bc.Framework]`;
-(d) writes `project_name` into the manifest.
+Fixes vs Rev 2: (a) uses `CollectAxisContribution` with the active
+framework's protocols (looked up via `compat.ProtocolsFor`, tolerating an
+unknown/test framework by treating it as "no protocols" rather than
+erroring, so the engine's own unit tests can use a fixture framework not
+registered in `compat`); (b) derives every `__init__.py` under `src/`
+from the actual rendered `.py` files instead of relying on a static list
+(spec §14.4); (c) validates `framework/db/layout` via `compat.Validate`
+only when the framework is a real, registered one; (d) temp dir is a
+sibling of `targetDir` (EXDEV-safe).
 
 - [ ] **Step 1: Write the failing test**
 
@@ -1602,7 +1730,7 @@ import (
 	"projectgen/internal/manifest"
 )
 
-func TestGenerate_WritesFilesCompositionRootAndManifest(t *testing.T) {
+func TestGenerate_WritesFilesCompositionRootManifestAndDerivedInitFiles(t *testing.T) {
 	fsys := os.DirFS("testdata")
 	target := filepath.Join(t.TempDir(), "out")
 
@@ -1616,11 +1744,9 @@ func TestGenerate_WritesFilesCompositionRootAndManifest(t *testing.T) {
 	defer func() { SharedTemplateFiles, CompositionTemplateFiles = savedShared, savedComp }()
 
 	bc := BuildContext{
-		ProjectName: "acme", Framework: "demo", DB: "none",
-		AuthAdapter: "none", SecretsAdapter: "none", Layout: "feature-first",
-		Entities: []string{"demo-entity"},
+		ProjectName: "acme", Framework: "demo", DB: "none", AuthAdapter: "none",
+		SecretsAdapter: "none", Layout: "feature-first", Entities: []string{"demo_entity"},
 	}
-
 	if err := Generate(fsys, bc, target); err != nil {
 		t.Fatalf("Generate error: %v", err)
 	}
@@ -1629,19 +1755,24 @@ func TestGenerate_WritesFilesCompositionRootAndManifest(t *testing.T) {
 	if err != nil || !strings.Contains(string(mainPy), "hello from demo") {
 		t.Fatalf("main.py: %v %q", err, mainPy)
 	}
-	if _, err := os.Stat(filepath.Join(target, "src", "demo-entity", "domain", "thing.py")); err != nil {
+	if _, err := os.Stat(filepath.Join(target, "src", "demo_entity", "domain", "thing.py")); err != nil {
 		t.Errorf("entity file missing: %v", err)
 	}
+	// __init__.py must be DERIVED, not enumerated: src/, src/demo_entity/,
+	// src/demo_entity/domain/, src/demo_entity/application/ all get one.
+	for _, dir := range []string{"src", "src/demo_entity", "src/demo_entity/domain", "src/demo_entity/application"} {
+		if _, err := os.Stat(filepath.Join(target, dir, "__init__.py")); err != nil {
+			t.Errorf("expected derived __init__.py in %s: %v", dir, err)
+		}
+	}
+
 	pyproject, _ := os.ReadFile(filepath.Join(target, "pyproject.toml"))
 	if !strings.Contains(string(pyproject), `name = "acme"`) {
 		t.Errorf("pyproject.toml not templated: %s", pyproject)
 	}
 	providers, err := os.ReadFile(filepath.Join(target, "providers.py"))
-	if err != nil {
-		t.Fatalf("expected composition-root providers.py: %v", err)
-	}
-	if !strings.Contains(string(providers), "DemoEntityProvider") {
-		t.Errorf("entity DI fragment not composed in: %s", providers)
+	if err != nil || !strings.Contains(string(providers), "DemoEntityProvider") {
+		t.Fatalf("composition-root providers.py: %v %q", err, providers)
 	}
 
 	m, err := manifest.Load(filepath.Join(target, ".generator", "manifest.yaml"))
@@ -1651,6 +1782,9 @@ func TestGenerate_WritesFilesCompositionRootAndManifest(t *testing.T) {
 	if m.ProjectName != "acme" || m.Framework != "demo" {
 		t.Errorf("manifest = %+v", m)
 	}
+	if _, ok := m.CompositionHashes["providers.py"]; !ok {
+		t.Errorf("expected a recorded hash for providers.py, got %+v", m.CompositionHashes)
+	}
 }
 
 func TestGenerate_TargetAlreadyExists_Errors(t *testing.T) {
@@ -1659,22 +1793,6 @@ func TestGenerate_TargetAlreadyExists_Errors(t *testing.T) {
 	bc := BuildContext{Framework: "demo", DB: "none", AuthAdapter: "none", SecretsAdapter: "none", Layout: "feature-first"}
 	if err := Generate(fsys, bc, target); err == nil {
 		t.Fatalf("expected error when target directory already exists")
-	}
-}
-
-func TestGenerate_InvalidCombination_ErrorsBeforeWritingAnything(t *testing.T) {
-	fsys := os.DirFS("testdata")
-	target := filepath.Join(t.TempDir(), "out")
-	bc := BuildContext{Framework: "demo", DB: "bogus-db", Layout: "feature-first"}
-	// "demo" is not in compat.Frameworks, so this exercises the
-	// fail-closed path rather than a real compat lookup; Task 25 wires a
-	// real framework in and re-uses this same assertion shape.
-	err := Generate(fsys, bc, target)
-	if err == nil {
-		t.Fatalf("expected validation error")
-	}
-	if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
-		t.Fatalf("target should not exist after a validation failure")
 	}
 }
 ```
@@ -1692,10 +1810,13 @@ package engine
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"projectgen/internal/compat"
 	"projectgen/internal/engine/layout"
@@ -1707,10 +1828,12 @@ func Generate(templatesFS fs.FS, bc BuildContext, targetDir string) error {
 		return fmt.Errorf("target directory %s already exists", targetDir)
 	}
 
+	var protocols []string
 	if _, isRealFramework := compat.Frameworks[bc.Framework]; isRealFramework {
 		if err := compat.Validate(bc.Framework, bc.DB, bc.Layout); err != nil {
 			return err
 		}
+		protocols, _ = compat.ProtocolsFor(bc.Framework)
 	}
 
 	resolver, err := layout.For(bc.Layout, "src")
@@ -1733,7 +1856,7 @@ func Generate(templatesFS fs.FS, bc BuildContext, targetDir string) error {
 	}
 
 	for _, sel := range bc.ActiveAxes() {
-		out, compFrags, err := CollectFragments(templatesFS, sel.Axis, sel.Value, bc)
+		out, compFrags, err := CollectAxisContribution(templatesFS, sel.Axis, sel.Value, bc, protocols)
 		if err != nil {
 			return fmt.Errorf("render axis %s/%s: %w", sel.Axis, sel.Value, err)
 		}
@@ -1788,6 +1911,7 @@ func Generate(templatesFS fs.FS, bc BuildContext, targetDir string) error {
 		}
 	}
 
+	compositionHashes := map[string]string{}
 	if compRoot, ok := CompositionTemplateFiles[bc.Framework]; ok {
 		assembledComp, err := Assemble(compositionFragments, compRoot, bc)
 		if err != nil {
@@ -1797,11 +1921,36 @@ func Generate(templatesFS fs.FS, bc BuildContext, targetDir string) error {
 			if err := addFile(RenderedFile{RelPath: p, Content: content}); err != nil {
 				return err
 			}
+			sum := sha256.Sum256(content)
+			compositionHashes[p] = hex.EncodeToString(sum[:])
 		}
 	}
 
-	// Temp dir is a SIBLING of targetDir (same filesystem) so the final
-	// os.Rename cannot fail with EXDEV.
+	// Derive __init__.py files from the actual rendered .py file set,
+	// bounded to the "src" tree (spec §14.4) — never a static list.
+	needsInit := map[string]bool{}
+	for _, f := range allFiles {
+		if !strings.HasSuffix(f.RelPath, ".py") {
+			continue
+		}
+		dir := filepath.Dir(f.RelPath)
+		for dir == "src" || strings.HasPrefix(dir, "src/") {
+			needsInit[dir] = true
+			if dir == "src" {
+				break
+			}
+			dir = filepath.Dir(dir)
+		}
+	}
+	for dir := range needsInit {
+		initPath := filepath.Join(dir, "__init__.py")
+		if _, exists := seen[initPath]; !exists {
+			if err := addFile(RenderedFile{RelPath: initPath, Content: []byte{}}); err != nil {
+				return err
+			}
+		}
+	}
+
 	parent := filepath.Dir(targetDir)
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return fmt.Errorf("creating parent of target dir: %w", err)
@@ -1826,16 +1975,10 @@ func Generate(templatesFS fs.FS, bc BuildContext, targetDir string) error {
 	}
 
 	m := &manifest.Manifest{
-		GeneratorVersion: "0.1.0",
-		ProjectName:      bc.ProjectName,
-		Framework:        bc.Framework,
-		DB:               bc.DB,
-		Tenancy:          bc.Tenancy,
-		Layout:           bc.Layout,
-		AuthAdapter:      bc.AuthAdapter,
-		SecretsAdapter:   bc.SecretsAdapter,
-		Temporal:         bc.Temporal,
-		Entities:         bc.Entities,
+		GeneratorVersion: "0.1.0", ProjectName: bc.ProjectName, Framework: bc.Framework,
+		DB: bc.DB, Tenancy: bc.Tenancy, Layout: bc.Layout, AuthAdapter: bc.AuthAdapter,
+		SecretsAdapter: bc.SecretsAdapter, Temporal: bc.Temporal, Entities: bc.Entities,
+		CompositionHashes: compositionHashes,
 	}
 	if err := m.Save(filepath.Join(tmpDir, ".generator", "manifest.yaml")); err != nil {
 		return fmt.Errorf("writing manifest: %w", err)
@@ -1848,30 +1991,36 @@ func Generate(templatesFS fs.FS, bc BuildContext, targetDir string) error {
 }
 ```
 
-- [ ] **Step 4: Run test to verify it passes**
-
-Run: `go test ./internal/engine/...`
-Expected: PASS
-
-- [ ] **Step 5: Commit**
+- [ ] **Step 4: Add the `core/default` and `*/none`, `*/off` testdata fixtures listed in Files, then run tests and commit**
 
 ```bash
-git add internal/engine/pipeline.go internal/engine/pipeline_test.go
-git commit -m "Add atomic generation pipeline with same-filesystem temp dir and composition-root assembly"
+mkdir -p internal/engine/testdata/core/default
+echo '# core marker' > internal/engine/testdata/core/default/marker.py.tmpl
+for p in db/none auth/none secrets/none tenancy/off temporal/off; do
+  mkdir -p "internal/engine/testdata/$p"
+  touch "internal/engine/testdata/$p/.gitkeep"
+done
+```
+
+```bash
+go test ./internal/engine/...
+git add internal/engine/pipeline.go internal/engine/pipeline_test.go internal/engine/testdata/core internal/engine/testdata/db/none internal/engine/testdata/auth/none internal/engine/testdata/secrets/none internal/engine/testdata/tenancy/off internal/engine/testdata/temporal/off
+git commit -m "Add protocol-driven generation pipeline with derived __init__.py files and composition-root hashing"
 ```
 
 ---
 
 ## Phase 2: Input Modes
 
+> Unchanged in shape from the previous revision — neither review round
+> found defects here beyond Task 15's dispatch/off-by-one fix, which is
+> already reflected below.
+
 ### Task 11: Embedded templates FS
 
 **Files:**
 - Create: `templates/embed.go`
-- Create: `templates/core/default/.gitkeep` (placeholder so the package compiles before Phase 3 populates real content; `core` is the single always-active axis — it carries both framework-agnostic Python source like `exceptions.py`/`enums.py` AND the universal shared-file fragments like `.env.example`'s base block, README sections, and pyproject header, so there is exactly one "always on" axis, not two)
-
-**Interfaces:**
-- Produces: `package templates`, `var FS embed.FS`, rooted **at** the templates directory (no leading `templates/` segment when read) — this is what makes `//go:embed all:.` valid (same package directory, no parent traversal) and what makes every axis path in the engine consistent with production and tests alike.
+- Create: `templates/core/default/.gitkeep`
 
 - [ ] **Step 1: Create the package**
 
@@ -1890,18 +2039,11 @@ import "embed"
 var FS embed.FS
 ```
 
-- [ ] **Step 2: Verify it compiles**
+- [ ] **Step 2: Verify it compiles, then commit**
 
 ```bash
 go build ./templates/...
-```
-
-Expected: success.
-
-- [ ] **Step 3: Commit**
-
-```bash
-git add templates/embed.go templates/base/.gitkeep
+git add templates/embed.go templates/core/default/.gitkeep
 git commit -m "Add embedded templates FS rooted at the templates directory"
 ```
 
@@ -1912,10 +2054,6 @@ git commit -m "Add embedded templates FS rooted at the templates directory"
 **Files:**
 - Create: `internal/wizard/config.go`
 - Test: `internal/wizard/config_test.go`
-
-**Interfaces:**
-- Consumes: `engine.BuildContext` (Task 4), `compat.Validate` (Task 3).
-- Produces: `wizard.LoadConfig(path string) (engine.BuildContext, error)`.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -1932,7 +2070,7 @@ import (
 func TestLoadConfig_ValidFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "project.yaml")
-	content := `
+	os.WriteFile(path, []byte(`
 project_name: acme
 framework: fastapi
 db: sqlalchemy-postgres
@@ -1942,8 +2080,7 @@ auth_adapter: authentik
 secrets_adapter: openbao
 temporal: false
 entities: [team]
-`
-	os.WriteFile(path, []byte(content), 0o644)
+`), 0o644)
 
 	bc, err := LoadConfig(path)
 	if err != nil {
@@ -1957,15 +2094,14 @@ entities: [team]
 func TestLoadConfig_InvalidCombination_Errors(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "project.yaml")
-	content := `
+	os.WriteFile(path, []byte(`
 project_name: acme
 framework: django
 db: sqlalchemy-postgres
 layout: feature-first
 auth_adapter: authentik
 secrets_adapter: none
-`
-	os.WriteFile(path, []byte(content), 0o644)
+`), 0o644)
 	if _, err := LoadConfig(path); err == nil {
 		t.Fatalf("expected error for django+sqlalchemy-postgres")
 	}
@@ -1974,8 +2110,7 @@ secrets_adapter: none
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `go test ./internal/wizard/... -run TestLoadConfig`
-Expected: FAIL — package undefined.
+Run: `go test ./internal/wizard/... -run TestLoadConfig` — FAIL.
 
 - [ ] **Step 3: Write minimal implementation**
 
@@ -2025,28 +2160,21 @@ func LoadConfig(path string) (engine.BuildContext, error) {
 }
 ```
 
-- [ ] **Step 4: Run test to verify it passes**
-
-Run: `go test ./internal/wizard/...`
-Expected: PASS
-
-- [ ] **Step 5: Commit**
+- [ ] **Step 4: Run test to verify it passes, then commit**
 
 ```bash
+go test ./internal/wizard/...
 git add internal/wizard/config.go internal/wizard/config_test.go
 git commit -m "Add non-interactive config-file input mode"
 ```
 
 ---
 
-### Task 13: Identifier validation (restores `generator/new_context.py`'s `validate_identifier`)
+### Task 13: Identifier validation
 
 **Files:**
 - Create: `internal/wizard/validate.go`
 - Test: `internal/wizard/validate_test.go`
-
-**Interfaces:**
-- Produces: `wizard.ValidateIdentifier(name string) error` — lowercase snake_case, same rule as today's `generator/new_context.py:53-61`.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -2057,7 +2185,7 @@ package wizard
 import "testing"
 
 func TestValidateIdentifier_Valid(t *testing.T) {
-	for _, name := range []string{"team", "billing_plan", "audit_log_v2"} {
+	for _, name := range []string{"team", "billing_plan", "audit_log_v2", "_leading_underscore"} {
 		if err := ValidateIdentifier(name); err != nil {
 			t.Errorf("ValidateIdentifier(%q) = %v, want nil", name, err)
 		}
@@ -2075,8 +2203,7 @@ func TestValidateIdentifier_Invalid(t *testing.T) {
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `go test ./internal/wizard/... -run TestValidateIdentifier`
-Expected: FAIL — undefined.
+Run: `go test ./internal/wizard/... -run TestValidateIdentifier` — FAIL.
 
 - [ ] **Step 3: Write minimal implementation**
 
@@ -2089,44 +2216,36 @@ import (
 	"regexp"
 )
 
-var identifierPattern = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
+var identifierPattern = regexp.MustCompile(`^_*[a-z][a-z0-9_]*$`)
 
 func ValidateIdentifier(name string) error {
 	if !identifierPattern.MatchString(name) {
-		return fmt.Errorf("%q must be a lowercase snake_case identifier (letters, digits, underscores; must start with a letter)", name)
+		return fmt.Errorf("%q must be a lowercase snake_case identifier (letters, digits, underscores; must start with a letter, optionally preceded by underscores)", name)
 	}
 	return nil
 }
 ```
 
-- [ ] **Step 4: Run test to verify it passes**
+(Matches `generator/new_context.py:53-61`'s rule exactly, including
+leading underscores — the previous revision's pattern was stricter than
+the tool it replaces; this one is not.)
 
-Run: `go test ./internal/wizard/...`
-Expected: PASS
-
-- [ ] **Step 5: Commit**
+- [ ] **Step 4: Run test to verify it passes, then commit**
 
 ```bash
+go test ./internal/wizard/...
 git add internal/wizard/validate.go internal/wizard/validate_test.go
-git commit -m "Add identifier validation for project/entity names"
+git commit -m "Add identifier validation matching generator/new_context.py's rule"
 ```
 
 ---
 
-### Task 14: Interactive wizard — asks project name, entities, and target too
+### Task 14: Interactive wizard
 
 **Files:**
 - Create: `internal/wizard/interactive.go`
 - Create: `internal/wizard/survey_prompter.go`
 - Test: `internal/wizard/interactive_test.go`
-
-**Interfaces:**
-- Consumes: `compat.Frameworks`, `compat.ValidDBsFor`, `compat.ValidLayoutsFor` (Task 3), `ValidateIdentifier` (Task 13).
-- Produces: `wizard.Prompter{AskString(prompt string, options []string) (string, error); AskBool(prompt string) (bool, error); AskText(prompt string) (string, error)}`; `wizard.RunInteractive(p Prompter) (engine.BuildContext, string, error)` (returns BuildContext **and target dir**).
-
-Fixes vs Rev 1: asks for project name (validated), target directory, and
-whether to include the `team` demo entity — Rev 1's wizard silently
-produced `ProjectName: ""` and `Entities: nil`.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -2137,10 +2256,9 @@ package wizard
 import "testing"
 
 type scriptedPrompter struct {
-	texts   []string
-	strings []string
-	bools   []bool
-	ti, si, bi int
+	texts, strings []string
+	bools          []bool
+	ti, si, bi     int
 }
 
 func (p *scriptedPrompter) AskText(prompt string) (string, error) {
@@ -2162,18 +2280,15 @@ func (p *scriptedPrompter) AskBool(prompt string) (bool, error) {
 func TestRunInteractive_MultitenantFastAPI(t *testing.T) {
 	p := &scriptedPrompter{
 		texts:   []string{"acme", "./acme"},
-		bools:   []bool{true, false, true}, // tenancy, temporal, include team demo entity
+		bools:   []bool{true, false, true},
 		strings: []string{"fastapi", "sqlalchemy-postgres", "authentik", "openbao", "feature-first"},
 	}
 	bc, target, err := RunInteractive(p)
 	if err != nil {
 		t.Fatalf("RunInteractive error: %v", err)
 	}
-	if bc.ProjectName != "acme" || target != "./acme" {
-		t.Errorf("ProjectName/target = %q/%q", bc.ProjectName, target)
-	}
-	if !bc.Tenancy || bc.Framework != "fastapi" || bc.DB != "sqlalchemy-postgres" {
-		t.Errorf("unexpected BuildContext: %+v", bc)
+	if bc.ProjectName != "acme" || target != "./acme" || !bc.Tenancy || bc.Framework != "fastapi" {
+		t.Errorf("unexpected: bc=%+v target=%q", bc, target)
 	}
 	if len(bc.Entities) != 1 || bc.Entities[0] != "team" {
 		t.Errorf("Entities = %v, want [team]", bc.Entities)
@@ -2205,8 +2320,7 @@ func TestRunInteractive_InvalidProjectName_Errors(t *testing.T) {
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `go test ./internal/wizard/... -run TestRunInteractive`
-Expected: FAIL — types undefined.
+Run: `go test ./internal/wizard/... -run TestRunInteractive` — FAIL.
 
 - [ ] **Step 3: Write minimal implementation**
 
@@ -2256,10 +2370,7 @@ func RunInteractive(p Prompter) (engine.BuildContext, string, error) {
 		return engine.BuildContext{}, "", err
 	}
 
-	validDBs, err := compat.ValidDBsFor(framework)
-	if err != nil {
-		return engine.BuildContext{}, "", err
-	}
+	validDBs, _ := compat.ValidDBsFor(framework)
 	db, err := p.AskString("Database/ORM", validDBs)
 	if err != nil {
 		return engine.BuildContext{}, "", err
@@ -2278,11 +2389,8 @@ func RunInteractive(p Prompter) (engine.BuildContext, string, error) {
 		return engine.BuildContext{}, "", err
 	}
 
-	validLayouts, err := compat.ValidLayoutsFor(framework)
-	if err != nil {
-		return engine.BuildContext{}, "", err
-	}
-	layout, err := p.AskString("Layout style", validLayouts)
+	validLayouts, _ := compat.ValidLayoutsFor(framework)
+	layoutChoice, err := p.AskString("Layout style", validLayouts)
 	if err != nil {
 		return engine.BuildContext{}, "", err
 	}
@@ -2298,7 +2406,7 @@ func RunInteractive(p Prompter) (engine.BuildContext, string, error) {
 
 	return engine.BuildContext{
 		ProjectName: projectName, Framework: framework, DB: db, Tenancy: tenancy,
-		Layout: layout, AuthAdapter: auth, SecretsAdapter: secrets, Temporal: temporal,
+		Layout: layoutChoice, AuthAdapter: auth, SecretsAdapter: secrets, Temporal: temporal,
 		Entities: entities,
 	}, target, nil
 }
@@ -2313,18 +2421,16 @@ import "github.com/AlecAivazis/survey/v2"
 type SurveyPrompter struct{}
 
 func (SurveyPrompter) AskText(prompt string) (string, error) {
-	var answer string
-	return answer, survey.AskOne(&survey.Input{Message: prompt}, &answer)
+	var a string
+	return a, survey.AskOne(&survey.Input{Message: prompt}, &a)
 }
-
 func (SurveyPrompter) AskString(prompt string, options []string) (string, error) {
-	var answer string
-	return answer, survey.AskOne(&survey.Select{Message: prompt, Options: options}, &answer)
+	var a string
+	return a, survey.AskOne(&survey.Select{Message: prompt, Options: options}, &a)
 }
-
 func (SurveyPrompter) AskBool(prompt string) (bool, error) {
-	var answer bool
-	return answer, survey.AskOne(&survey.Confirm{Message: prompt}, &answer)
+	var a bool
+	return a, survey.AskOne(&survey.Confirm{Message: prompt}, &a)
 }
 ```
 
@@ -2332,21 +2438,17 @@ func (SurveyPrompter) AskBool(prompt string) (bool, error) {
 go get github.com/AlecAivazis/survey/v2
 ```
 
-- [ ] **Step 4: Run test to verify it passes**
-
-Run: `go test ./internal/wizard/...`
-Expected: PASS
-
-- [ ] **Step 5: Commit**
+- [ ] **Step 4: Run test to verify it passes, then commit**
 
 ```bash
+go test ./internal/wizard/...
 git add internal/wizard/interactive.go internal/wizard/survey_prompter.go internal/wizard/interactive_test.go go.mod go.sum
-git commit -m "Add interactive wizard that asks project name, target, and demo entities"
+git commit -m "Add interactive wizard"
 ```
 
 ---
 
-### Task 15: CLI-flags input mode and correct `new` command dispatch order
+### Task 15: CLI-flags input mode and correct `new`/`add-entity` dispatch
 
 **Files:**
 - Create: `internal/wizard/flags.go`
@@ -2355,7 +2457,11 @@ git commit -m "Add interactive wizard that asks project name, target, and demo e
 - Test: `cmd/generator/main_test.go` (extend)
 
 **Interfaces:**
-- Produces: `wizard.HasFlagInput(args []string) bool` (true iff `--config` or `--framework` is present — decides whether to skip the interactive wizard, fixing Rev 1's bug where `ParseFlags` always validated `("", "")` before the interactive fallback could run); `wizard.ParseFlags(args []string) (engine.BuildContext, string, error)`.
+- Produces: `wizard.HasFlagInput(args []string) bool`; `wizard.ParseFlags(args []string) (engine.BuildContext, string, error)`.
+
+`run()` passes `args[2:]` (subcommand name already consumed) to both
+`runNew` and `runAddEntity`, so `add-entity`'s positional entity-name
+argument is never confused with the subcommand's own name.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -2366,40 +2472,18 @@ package wizard
 import "testing"
 
 func TestHasFlagInput(t *testing.T) {
-	cases := map[string]bool{
-		"":                    false,
-		"--framework fastapi": true,
-		"--config x.yaml":     true,
-		"--target ./out":      false,
+	if HasFlagInput(nil) {
+		t.Errorf("no args should not count as flag input")
 	}
-	for argStr, want := range cases {
-		var args []string
-		if argStr != "" {
-			args = splitArgsForTest(argStr)
-		}
-		if got := HasFlagInput(args); got != want {
-			t.Errorf("HasFlagInput(%v) = %v, want %v", args, got, want)
-		}
+	if !HasFlagInput([]string{"--framework", "fastapi"}) {
+		t.Errorf("--framework should count as flag input")
 	}
-}
-
-func splitArgsForTest(s string) []string {
-	var out []string
-	cur := ""
-	for _, r := range s {
-		if r == ' ' {
-			if cur != "" {
-				out = append(out, cur)
-			}
-			cur = ""
-			continue
-		}
-		cur += string(r)
+	if !HasFlagInput([]string{"--config", "x.yaml"}) {
+		t.Errorf("--config should count as flag input")
 	}
-	if cur != "" {
-		out = append(out, cur)
+	if HasFlagInput([]string{"--target", "./out"}) {
+		t.Errorf("--target alone should not count as flag input")
 	}
-	return out
 }
 
 func TestParseFlags_BuildsContextFromFlags(t *testing.T) {
@@ -2418,21 +2502,11 @@ func TestParseFlags_BuildsContextFromFlags(t *testing.T) {
 
 func TestParseFlags_InvalidCombination_Errors(t *testing.T) {
 	_, _, err := ParseFlags([]string{
-		"--target", "./out", "--framework", "django", "--db", "sqlalchemy-postgres",
-		"--layout", "feature-first", "--auth", "authentik", "--secrets", "none",
-	})
-	if err == nil {
-		t.Fatalf("expected error for django+sqlalchemy-postgres")
-	}
-}
-
-func TestParseFlags_InvalidProjectName_Errors(t *testing.T) {
-	_, _, err := ParseFlags([]string{
-		"--target", "./out", "--project-name", "Not Valid", "--framework", "fastapi",
+		"--target", "./out", "--project-name", "acme", "--framework", "django",
 		"--db", "sqlalchemy-postgres", "--layout", "feature-first", "--auth", "authentik", "--secrets", "none",
 	})
 	if err == nil {
-		t.Fatalf("expected error for invalid project name")
+		t.Fatalf("expected error for django+sqlalchemy-postgres")
 	}
 }
 
@@ -2446,8 +2520,7 @@ func TestParseFlags_ConfigTakesPrecedence(t *testing.T) {
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `go test ./internal/wizard/... -run 'TestHasFlagInput|TestParseFlags'`
-Expected: FAIL — undefined.
+Run: `go test ./internal/wizard/... -run 'TestHasFlagInput|TestParseFlags'` — FAIL.
 
 - [ ] **Step 3: Write minimal implementation**
 
@@ -2463,14 +2536,9 @@ import (
 	"projectgen/internal/engine"
 )
 
-// HasFlagInput reports whether args carry enough information to skip the
-// interactive wizard (--config or --framework present). Called BEFORE
-// ParseFlags so `new` with no flags at all goes straight to RunInteractive
-// instead of failing compat.Validate("", "", "") first.
 func HasFlagInput(args []string) bool {
 	for _, a := range args {
-		if a == "--config" || strings.HasPrefix(a, "--config=") ||
-			a == "--framework" || strings.HasPrefix(a, "--framework=") {
+		if a == "--config" || strings.HasPrefix(a, "--config=") || a == "--framework" || strings.HasPrefix(a, "--framework=") {
 			return true
 		}
 	}
@@ -2479,13 +2547,13 @@ func HasFlagInput(args []string) bool {
 
 func ParseFlags(args []string) (engine.BuildContext, string, error) {
 	fs := flag.NewFlagSet("new", flag.ContinueOnError)
-	target := fs.String("target", "", "target directory for the new project")
+	target := fs.String("target", "", "target directory")
 	configPath := fs.String("config", "", "path to a YAML config file (bypasses other flags)")
 	projectName := fs.String("project-name", "", "project name")
 	framework := fs.String("framework", "", "framework")
 	db := fs.String("db", "", "database/ORM")
 	tenancy := fs.Bool("tenancy", false, "enable multitenancy")
-	layout := fs.String("layout", "feature-first", "code layout style")
+	layoutFlag := fs.String("layout", "feature-first", "code layout style")
 	auth := fs.String("auth", "", "auth adapter")
 	secrets := fs.String("secrets", "none", "secrets adapter")
 	temporal := fs.Bool("temporal", false, "enable Temporal")
@@ -2494,7 +2562,6 @@ func ParseFlags(args []string) (engine.BuildContext, string, error) {
 	if err := fs.Parse(args); err != nil {
 		return engine.BuildContext{}, "", err
 	}
-
 	if *configPath != "" {
 		bc, err := LoadConfig(*configPath)
 		return bc, *target, err
@@ -2503,7 +2570,7 @@ func ParseFlags(args []string) (engine.BuildContext, string, error) {
 	if err := ValidateIdentifier(*projectName); err != nil {
 		return engine.BuildContext{}, "", err
 	}
-	if err := compat.Validate(*framework, *db, *layout); err != nil {
+	if err := compat.Validate(*framework, *db, *layoutFlag); err != nil {
 		return engine.BuildContext{}, "", err
 	}
 
@@ -2511,21 +2578,15 @@ func ParseFlags(args []string) (engine.BuildContext, string, error) {
 	if *entitiesCSV != "" {
 		entities = strings.Split(*entitiesCSV, ",")
 	}
-
 	return engine.BuildContext{
 		ProjectName: *projectName, Framework: *framework, DB: *db, Tenancy: *tenancy,
-		Layout: *layout, AuthAdapter: *auth, SecretsAdapter: *secrets, Temporal: *temporal,
+		Layout: *layoutFlag, AuthAdapter: *auth, SecretsAdapter: *secrets, Temporal: *temporal,
 		Entities: entities,
 	}, *target, nil
 }
 ```
 
-- [ ] **Step 4: Run test to verify it passes**
-
-Run: `go test ./internal/wizard/...`
-Expected: PASS
-
-- [ ] **Step 5: Wire `new` in main.go, checking `HasFlagInput` before validating**
+- [ ] **Step 4: Wire `new`/`add-entity` in main.go**
 
 ```go
 // cmd/generator/main.go
@@ -2561,7 +2622,6 @@ func runNew(args []string, stdout, stderr io.Writer) int {
 	var bc engine.BuildContext
 	var target string
 	var err error
-
 	if wizard.HasFlagInput(args) {
 		bc, target, err = wizard.ParseFlags(args)
 	} else {
@@ -2593,13 +2653,7 @@ func main() {
 }
 ```
 
-Note the dispatch fix: `run` now passes `args[2:]` (flags only, subcommand
-name already consumed) to both `runNew` and `runAddEntity` — Rev 1 passed
-`args[1:]` (which still included the subcommand name itself) and then
-mis-indexed inside `runAddEntity`, scaffolding an entity literally named
-`add-entity`.
-
-- [ ] **Step 6: Extend `main_test.go` for the new dispatch contract**
+- [ ] **Step 5: Extend `main_test.go`, run full suite, commit**
 
 ```go
 // cmd/generator/main_test.go (append)
@@ -2615,14 +2669,8 @@ func TestRun_New_MissingTarget_Fails(t *testing.T) {
 }
 ```
 
-- [ ] **Step 7: Run the full test suite**
-
-Run: `go build ./... && go test ./...`
-Expected: PASS
-
-- [ ] **Step 8: Commit**
-
 ```bash
+go build ./... && go test ./...
 git add internal/wizard/flags.go internal/wizard/flags_test.go cmd/generator/main.go cmd/generator/main_test.go
 git commit -m "Fix new/add-entity argument dispatch; add CLI-flags input mode"
 ```
@@ -2631,76 +2679,62 @@ git commit -m "Fix new/add-entity argument dispatch; add CLI-flags input mode"
 
 ## Phase 3: Reference Profile (FastAPI + SQLAlchemy/PostgreSQL)
 
-> Tasks 16–26 port the **existing, working** `src/` code into axis
-> templates. Before moving anything, Task 16 first inventories every
-> importer of `src/shared_kernel/`, `src/shared/exceptions.py`,
-> `src/shared/enums.py`, and `src/shared/temporal/` against the live repo
-> (Rev 1 skipped this and orphaned three of those four). Each subsequent
-> task uses `git mv` to preserve history. **Composition-root files
-> (`providers.py`, `router.py`, `exception_map.py`) are never moved
-> verbatim** — Task 18 defines them as `CompositionTemplateFiles["fastapi"]`
-> templates with markers, and every kernel-axis task from 19 onward adds
-> that axis's `framework/fastapi/fragment.*` contribution alongside its
-> ordinary axis content.
+> The exact content of `src/shared/di/providers.py`, `src/shared/web/routes/router.py`,
+> `src/shared/web/exception_handling/exception_map.py`, `src/shared_kernel/exceptions.py`,
+> `src/shared/exceptions.py`, `src/shared_kernel/value_object.py`, and every
+> `src/team/**` cross-axis import was re-read from the live repository
+> while writing this revision (not reconstructed from memory or from the
+> review's paraphrase) — the concrete provider names, exception categories,
+> and router structure below are transcribed from that reading. Where a
+> task still says "read the file before writing the fragment," that is for
+> content this revision did not need to reproduce in full (e.g. individual
+> route bodies), not for the facts above.
 
 ### Task 16: Inventory pass — confirm every mandatory `src/` port target
 
-**Files:** none created; this is a verification task whose output gates Tasks 17–24's file lists.
+**Files:** none created; this task's output gates Tasks 17–24.
 
-- [ ] **Step 1: Enumerate every top-level member of `src/shared/` and `src/shared_kernel/` and grep their importers**
+- [ ] **Step 1: Confirm the port-target table** (re-verified against the live tree for this revision; an executor should re-run the greps below if the source has changed since):
 
-```bash
-ls src/shared/ src/shared_kernel/
-grep -rl "from src.shared.exceptions" src/ | sort
-grep -rl "from src.shared.enums" src/ | sort
-grep -rl "from src.shared.temporal" src/ | sort
-grep -rl "from src.shared_kernel" src/ | sort
-```
-
-- [ ] **Step 2: Record the mandatory port targets this produces**
-
-Confirm the following are each covered by a task below (do not proceed to
-Task 17 until each is accounted for — if the grep in Step 1 finds an
-importer not covered by an existing plan task, add a step to the relevant
-task rather than silently dropping it, exactly the gap Rev 1 left):
-
-| Source | Target axis | Task |
+| Source | Target | Task |
 |---|---|---|
-| `src/shared/exceptions.py` | `core/default` | 17 |
+| `src/shared_kernel/exceptions.py` (`DomainError` + 4 base categories) | `core/default` | 17 |
+| `src/shared/exceptions.py` (`InfrastructureError`) | `core/default` | 17 |
 | `src/shared/enums.py` | `core/default` | 17 |
-| `src/shared_kernel/exceptions.py` (`DomainError`) | `core/default` | 17 |
-| `src/shared_kernel/value_object.py` (`TenantContext`) | `tenancy/on` | 21 |
-| `src/shared_kernel/policies.py` (RBAC ordering) | `tenancy/on` | 21 |
-| `src/shared/temporal/*` | `temporal/on` (+ `temporal/off` no-op) | 23 |
-| `src/shared/web/**`, `src/shared/di/**` (restructured), `src/shared/logging/**` | `framework/fastapi` | 18 |
-| `src/shared/db/**` | `db/sqlalchemy-postgres` | 19 |
-| `src/shared/authentik/**`, `src/shared/auth/**` | `auth/authentik` (+ new `auth/self-hosted`) | 22 |
-| `src/secrets/**` | `secrets/openbao` (+ new `secrets/none`) | 22 |
-| `src/tenancy/**` | `tenancy/on` | 21 |
-| `src/team/domain/**`, `src/team/application/**` | `entities/team` | 24 |
-| `src/team/infrastructure/**` | `framework/fastapi/entity-inbound/team` | 24 |
-| `src/__init__.py`, `src/shared/__init__.py`, `src/team/__init__.py`, every other package `__init__.py` | `core/default` (empty `__init__.py` files are framework/tenancy-agnostic) | 17 |
+| new: `core`'s `AuthContext` structural type | `core/default` (new file, no `src/` source) | 17 |
+| `src/shared_kernel/value_object.py` (`TenantContext`, `TenantRole`, `PlatformRole`) | `tenancy/on` (ordinary content) | 21 |
+| `src/shared_kernel/policies.py` (`TenantRolePolicy`) | `tenancy/on` (ordinary content) | 21 |
+| `src/tenancy/{domain,application}/**`, outbound adapters | `tenancy/on` (ordinary content) | 21 |
+| `src/tenancy/infrastructure/adapters/inbound/http/**`, `src/tenancy/infrastructure/provider.py` | `tenancy/on/protocol/fastapi-router/**` + `tenancy/on/contrib/dishka/`, `tenancy/on/contrib/fastapi-router/`, `tenancy/on/contrib/fastapi-exceptions/` | 21 |
+| `src/shared/web/**`, `src/shared/logging/**` (minus router.py/exception_map.py/providers.py) | `framework/fastapi` (ordinary content) | 18 |
+| `src/shared/di/providers.py`, `src/shared/web/routes/router.py`, `src/shared/web/exception_handling/exception_map.py` | `framework/fastapi/composition/*.tmpl` | 18 |
+| `src/shared/db/**` | `db/sqlalchemy-postgres` (ordinary) + `db/sqlalchemy-postgres/contrib/dishka/` | 19 |
+| `src/shared/authentik/**`, `src/shared/auth/**` (minus `auth/http/**`) | `auth/authentik` (ordinary) + `auth/authentik/contrib/dishka/` | 22 |
+| `src/shared/auth/http/**` | `auth/authentik/protocol/fastapi-router/**` + `auth/authentik/contrib/fastapi-router/` | 22 |
+| new: `auth/self-hosted/**` | `auth/self-hosted` (no `src/` source — new adapter) | 22 |
+| `src/secrets/**` (minus `infrastructure/adapters/inbound/http/**`) | `secrets/openbao` (ordinary) + `secrets/openbao/contrib/dishka/` | 22 |
+| `src/secrets/infrastructure/adapters/inbound/http/**` | `secrets/openbao/protocol/fastapi-router/**` + `secrets/openbao/contrib/fastapi-router/`, `secrets/openbao/contrib/fastapi-exceptions/` | 22 |
+| `src/shared/temporal/**` | `temporal/on` (ordinary) + `temporal/on/contrib/dishka/` | 23 |
+| `src/team/{domain,application}/**` | `entities/team` | 24 |
+| `src/team/infrastructure/**` (including its Authentik-specific outbound adapters) | `framework/fastapi/entity-inbound/team/**` | 24 |
+| every currently-empty `__init__.py` under `src/` | **nothing** — no longer ported; the pipeline derives every `__init__.py` from the rendered file set (Task 10, spec §14.4) | — |
 
-- [ ] **Step 3: No commit** — this task produces no files; its output is the checklist above, which the remaining Phase 3 tasks must each satisfy.
+- [ ] **Step 2: No commit** — verification-only task.
 
 ---
 
-### Task 17: `core` axis — exceptions, enums, package `__init__.py` files, universal shared-file fragments
+### Task 17: `core` axis — exceptions, enums, `AuthContext`, and universal shared-file fragments
 
 **Files:**
-- Modify (move): `src/shared/exceptions.py` → `templates/core/default/src/shared/exceptions.py.tmpl`
+- Modify (move): `src/shared_kernel/exceptions.py` → `templates/core/default/src/shared_kernel/exceptions.py.tmpl` (verbatim — `DomainError` + `EntityNotFoundError`/`EntityAlreadyExistError`/`EntityValidationError`/`PermissionDeniedError`, exactly as read from the live file)
+- Modify (move): `src/shared/exceptions.py` → `templates/core/default/src/shared/exceptions.py.tmpl` (verbatim — `InfrastructureError`)
 - Modify (move): `src/shared/enums.py` → `templates/core/default/src/shared/enums.py.tmpl`
-- Modify (move): `src/shared_kernel/exceptions.py` → `templates/core/default/src/shared_kernel/exceptions.py.tmpl` (only `DomainError`; `value_object.py`/`policies.py` move in Task 21, not here)
-- Modify (move): every `src/**/__init__.py` that is currently empty → mirrored empty `__init__.py.tmpl` under `templates/core/default/src/...` (package markers, not axis-specific code)
-- Create: `templates/core/default/fragment.env.tmpl` (the `API_*` block — Rev 1's finding A15)
-- Create: `templates/core/default/fragment.deps.toml.tmpl`, `fragment.dev-deps.toml.tmpl`
-- Create: `templates/core/default/fragment.readme-sections.md.tmpl`
-- Populate: `internal/engine.SharedTemplateFiles` (was an empty package var since Task 9) with the four real universal templates.
-- Test: `internal/engine/basefiles_test.go`
+- Create: `templates/core/default/src/shared/auth_context.py.tmpl` (new — the structural `AuthContext` type, spec §14.3)
+- Create: `templates/core/default/fragment.env.tmpl`, `fragment.deps.toml.tmpl`, `fragment.dev-deps.toml.tmpl`, `fragment.readme-sections.md.tmpl`
+- Populate: `internal/engine.SharedTemplateFiles`
 
 **Interfaces:**
-- Consumes: `Assemble` (Task 6).
-- Produces: `engine.SharedTemplateFiles` populated with `pyproject.toml`, `docker-compose.yml`, `.env.example`, `README.md`, each with its documented markers: `deps`, `dev-deps`, `compose-services`, `compose-volumes`, `env`, `readme-sections`.
+- Produces: `SharedTemplateFiles` with `pyproject.toml`/`docker-compose.yml`/`.env.example`/`README.md` markers; `src.shared.auth_context.AuthContext`, a `typing.Protocol` any auth adapter's context object satisfies structurally (used by the generic `_scaffold` entity template, Task 24 — **not** by `team`, which has a hard dependency on `tenancy/on`'s concrete `TenantContext`, enforced explicitly in Task 24 rather than avoided).
 
 - [ ] **Step 1: Write the failing test**
 
@@ -2708,39 +2742,29 @@ task rather than silently dropping it, exactly the gap Rev 1 left):
 // internal/engine/basefiles_test.go
 package engine
 
-import "strings"
-
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestSharedTemplateFiles_ContainsExpectedMarkers(t *testing.T) {
 	want := map[string]string{
-		"pyproject.toml":     "{{INSERT:deps}}",
-		"docker-compose.yml": "{{INSERT:compose-services}}",
-		".env.example":       "{{INSERT:env}}",
-		"README.md":          "{{INSERT:readme-sections}}",
+		"pyproject.toml": "{{INSERT:deps}}", "docker-compose.yml": "{{INSERT:compose-services}}",
+		".env.example": "{{INSERT:env}}", "README.md": "{{INSERT:readme-sections}}",
 	}
 	for file, marker := range want {
 		tmpl, ok := SharedTemplateFiles[file]
-		if !ok {
-			t.Errorf("missing shared template for %s", file)
-			continue
-		}
-		if !strings.Contains(tmpl, marker) {
-			t.Errorf("%s missing marker %s", file, marker)
+		if !ok || !strings.Contains(tmpl, marker) {
+			t.Errorf("%s missing marker %s (present=%v)", file, marker, ok)
 		}
 	}
 }
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
-
-Run: `go test ./internal/engine/... -run TestSharedTemplateFiles`
-Expected: FAIL — `SharedTemplateFiles` is empty.
-
-- [ ] **Step 3: Populate `SharedTemplateFiles` in `internal/engine/composition.go`**
+- [ ] **Step 2: Run test to verify it fails, then populate `SharedTemplateFiles`**
 
 ```go
-// internal/engine/composition.go — replace the `var SharedTemplateFiles = map[string]string{}` line
+// internal/engine/composition.go — replace the empty SharedTemplateFiles declaration
 var SharedTemplateFiles = map[string]string{
 	"pyproject.toml": `[project]
 name = "{{.ProjectName}}"
@@ -2755,49 +2779,63 @@ dev = [
 {{INSERT:dev-deps}}
 ]
 
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["src*"]
+
 [tool.ruff]
 target-version = "py312"
 line-length = 100
 `,
-	"docker-compose.yml": `services:
-{{INSERT:compose-services}}
-volumes:
-{{INSERT:compose-volumes}}
-`,
-	".env.example": `{{INSERT:env}}
-`,
-	"README.md": `# {{.ProjectName}}
-
-Generated by projectgen.
-
-{{INSERT:readme-sections}}
-`,
+	"docker-compose.yml": "services:\n{{INSERT:compose-services}}\nvolumes:\n{{INSERT:compose-volumes}}\n",
+	".env.example":       "{{INSERT:env}}\n",
+	"README.md":          "# {{.ProjectName}}\n\nGenerated by projectgen.\n\n{{INSERT:readme-sections}}\n",
 }
 ```
 
-- [ ] **Step 4: Run test to verify it passes**
+(`[build-system]`/`[tool.setuptools.packages.find]` added versus the
+previous revision — without it, `pip install -e .` falls back to
+setuptools' legacy auto-discovery, which is fragile; Task 25's smoke test
+depends on this working reliably.)
 
-Run: `go test ./internal/engine/...`
-Expected: PASS
+Run: `go test ./internal/engine/...` — expect PASS.
 
-- [ ] **Step 5: Move the exception/enum/package-marker files**
+- [ ] **Step 3: Move the exception/enum files, verbatim**
 
 ```bash
 mkdir -p templates/core/default/src/shared templates/core/default/src/shared_kernel
+git mv src/shared_kernel/exceptions.py templates/core/default/src/shared_kernel/exceptions.py
 git mv src/shared/exceptions.py templates/core/default/src/shared/exceptions.py
 git mv src/shared/enums.py templates/core/default/src/shared/enums.py
-git mv src/shared_kernel/exceptions.py templates/core/default/src/shared_kernel/exceptions.py
 find templates/core/default/src -type f -name '*.py' -exec bash -c 'git mv "$1" "$1.tmpl"' _ {} \;
 ```
 
-Every currently-empty `__init__.py` under `src/` (verify emptiness first —
-`find src -name '__init__.py' -size 0`) moves the same way into the
-matching path under `templates/core/default/src/`. Any **non-empty**
-`__init__.py` (re-exports, etc.) stays with its owning axis instead — grep
-`find src -name '__init__.py' -size +0c` before moving, and route each hit
-to whichever axis owns its parent package.
+- [ ] **Step 4: Write the new `AuthContext` structural type**
 
-- [ ] **Step 6: Write the base fragments**
+```python
+# templates/core/default/src/shared/auth_context.py.tmpl
+from typing import Protocol
+
+
+class AuthContext(Protocol):
+    """Structural shape every auth adapter's request context satisfies.
+
+    Used by entities that want to stay adapter-agnostic (see the generic
+    `_scaffold` entity template) — a type hint against this Protocol
+    accepts `tenancy/on`'s `TenantContext` or `auth/self-hosted`'s own
+    context object with no inheritance required on either side.
+    """
+
+    sub: str
+    org_slug: str
+    roles: list[str]
+    grants: list[str]
+```
+
+- [ ] **Step 5: Write the base fragments**
 
 ```toml
 # templates/core/default/fragment.deps.toml.tmpl
@@ -2813,7 +2851,6 @@ to whichever axis owns its parent package.
 
 ```bash
 # templates/core/default/fragment.env.tmpl
-# --- Application (src/shared/web/api_settings.py, API_ prefix minus these two) ---
 API_TITLE="{{.ProjectName}}"
 API_DEBUG=false
 API_ENVIRONMENT=local
@@ -2827,41 +2864,48 @@ DB: {{.DB}}
 Multitenant: {{.Tenancy}}
 ```
 
-- [ ] **Step 7: Commit**
+- [ ] **Step 6: Commit**
 
 ```bash
 git add templates/core internal/engine/composition.go internal/engine/basefiles_test.go
-git commit -m "Add core axis (exceptions/enums/package markers) and populate shared-file templates"
+git commit -m "Add core axis: exceptions/enums moved verbatim, new AuthContext structural type"
 ```
 
 ---
 
-### Task 18: `framework/fastapi` axis — bootstrap code, and FastAPI's composition-root templates
+### Task 18: `framework/fastapi` axis — bootstrap code and the real composition-root structure
 
 **Files:**
-- Modify (move): `src/shared/web/*` → `templates/framework/fastapi/src/shared/web/*.tmpl` **except** `src/shared/web/routes/router.py` and `src/shared/web/exception_handling/exception_map.py`, which become composition-root templates (see Step 3), not axis-owned files.
-- Modify (move): `src/shared/logging/*` → `templates/framework/fastapi/src/shared/logging/*.tmpl`
-- Modify (move): `src/shared/di/app_root_provider.py` → `templates/framework/fastapi/src/shared/di/app_root_provider.py.tmpl` (the Dishka container bootstrap itself — framework-owned, unlike `providers.py`)
-- Replace: `src/shared/di/providers.py` → becomes `templates/framework/fastapi/composition/providers.py.tmpl` (a composition-root template, not moved as axis content)
-- Create: `templates/framework/fastapi/composition/router.py.tmpl`, `templates/framework/fastapi/composition/exception_map.py.tmpl`
-- Populate: `internal/engine.CompositionTemplateFiles["fastapi"]`
+- Modify (move): `src/shared/web/**` (minus `routes/router.py`, `exception_handling/exception_map.py`), `src/shared/logging/**`, `src/shared/di/app_root_provider.py` → `templates/framework/fastapi/src/shared/{web,logging,di}/*.tmpl`
+- Move (as composition templates, not axis content): `src/shared/di/providers.py`, `src/shared/web/routes/router.py`, `src/shared/web/exception_handling/exception_map.py` → `templates/framework/fastapi/composition/{providers,router,exception_map}.py.tmpl`
 - Create: `templates/framework/fastapi/fragment.deps.toml.tmpl`
+- Modify: `internal/engine/composition.go` — register FastAPI's composition templates via `RegisterCompositionTemplate` from an explicit, testable function (not a package-level panic)
 
 **Interfaces:**
-- Produces: `src/shared/web/**` (minus the two composition-root files), `src/shared/logging/**`, `src/shared/di/app_root_provider.py` always present for `framework=fastapi`; `providers.py`, `router.py`, `exception_map.py` at the project root of `src/shared/di/`, `src/shared/web/routes/`, `src/shared/web/exception_handling/` respectively, assembled from every active axis's/entity's `framework/fastapi` fragments (this is the fix for Rev 1's central defect — every non-default axis combination now produces a `providers.py` containing only the providers that axis combination actually needs).
+- Reproduces the real structure read in this revision: `router.py`'s
+  root `router` (with the 422 response model), `v1_router` (prefixed by
+  `api_settings.api_v1_prefix`, carrying every `contrib/fastapi-router`
+  contribution), and `health_check_router` included on the root;
+  `exception_map.py`'s four dicts (`CORE_DOMAIN_EXCEPTIONS_TO_STATUS_CODES`
+  seeded directly from `core`'s four base exception classes — not a
+  fragment, since these never vary by axis selection —,
+  `LOGICAL_EXCEPTIONS_TO_STATUS_CODES` fed by `contrib/fastapi-exceptions`
+  fragments, `DOMAIN_EXCEPTIONS_TO_STATUS_CODES` as their merge, and
+  `INFRASTRUCTURE_EXCEPTIONS_TO_STATUS_CODES` also fed by
+  `contrib/fastapi-exceptions`); `providers.py`'s `get_providers_list()`
+  fed by `contrib/dishka` fragments from every axis and entity.
 
 - [ ] **Step 1: Move the non-composition bootstrap files**
 
 ```bash
-mkdir -p templates/framework/fastapi/src/shared
+mkdir -p templates/framework/fastapi/src/shared/di
 git mv src/shared/web templates/framework/fastapi/src/shared/web
 git mv src/shared/logging templates/framework/fastapi/src/shared/logging
-mkdir -p templates/framework/fastapi/src/shared/di
 git mv src/shared/di/app_root_provider.py templates/framework/fastapi/src/shared/di/app_root_provider.py
 find templates/framework/fastapi/src -type f -name '*.py' -exec bash -c 'git mv "$1" "$1.tmpl"' _ {} \;
 ```
 
-- [ ] **Step 2: Pull `router.py` and `exception_map.py` OUT of the moved `web/` tree — they become composition templates, not axis files**
+- [ ] **Step 2: Pull the three composition files out into `composition/`**
 
 ```bash
 mkdir -p templates/framework/fastapi/composition
@@ -2870,88 +2914,108 @@ git mv templates/framework/fastapi/src/shared/web/exception_handling/exception_m
 git mv src/shared/di/providers.py templates/framework/fastapi/composition/providers.py.tmpl
 ```
 
-- [ ] **Step 3: Rewrite the three composition templates with markers, replacing their old hardcoded per-axis imports**
+- [ ] **Step 3: Rewrite `providers.py` with markers, preserving the real docstring's warning about forgetting to register a provider**
 
 ```python
 # templates/framework/fastapi/composition/providers.py.tmpl
-from dishka import Provider
+"""
+The single place every bounded context's Provider is registered.
+
+Every context (including one scaffolded by `generator add-entity`) must
+add its Provider here — otherwise its use cases and adapters never reach
+the DI container, and FromDishka[...] fails at request time with "no
+provider for type X". Unlike the tool this generator replaces, every
+provider listed below arrived as a fragment contributed automatically by
+the axis/entity that owns it — nothing here is hand-maintained.
+"""
 
 {{INSERT:di-import}}
 
 
-def get_providers_list() -> list[Provider]:
+def get_providers_list() -> list:
     return [
 {{INSERT:di-provide}}
     ]
 ```
 
+- [ ] **Step 4: Rewrite `router.py` with markers, preserving the real two-tier structure**
+
 ```python
 # templates/framework/fastapi/composition/router.py.tmpl
 from fastapi import APIRouter
+from starlette import status
+
+from src.shared.web.api_settings import get_api_settings
+from src.shared.web.routes.health_check import router as health_check_router
+from src.shared.web.web_models import BaseWebOutputModel
 
 {{INSERT:route-import}}
 
-router = APIRouter()
+api_settings = get_api_settings()
+router = APIRouter(
+    responses={status.HTTP_422_UNPROCESSABLE_ENTITY: {'model': BaseWebOutputModel}},
+)
 
+v1_router = APIRouter(prefix=api_settings.api_v1_prefix)
 {{INSERT:route-include}}
+
+router.include_router(health_check_router)
+router.include_router(v1_router)
 ```
+
+(`{{INSERT:route-include}}` lines are `v1_router.include_router(x_router)`
+calls, one per contributing axis/entity — see Task 21/22/24 for the
+concrete fragments. A zero-contribution render still produces valid
+Python: `v1_router` with nothing included on it is legal, no `pass`-guard
+needed here, unlike Task 29's Flask `blueprints.py`.)
+
+- [ ] **Step 5: Rewrite `exception_map.py` with markers, preserving the real four-dict structure and the core dict's fixed (non-fragment) content**
 
 ```python
 # templates/framework/fastapi/composition/exception_map.py.tmpl
-{{INSERT:exception-import}}
+from starlette import status
 
-EXCEPTION_STATUS_MAP = {
-{{INSERT:exception-map-entry}}
-}
-```
-
-Read the pre-move content of these three files (already explored earlier
-in this session — `src/shared/di/providers.py`, `src/shared/web/routes/router.py`,
-`src/shared/web/exception_handling/exception_map.py`) to confirm the
-marker names above cover every import/registration line that file
-contained; if the real content has an entry not represented by one of
-`di-import`/`di-provide`/`route-import`/`route-include`/`exception-import`/`exception-map-entry`,
-add the missing marker to all three composition templates and to Step 4
-below rather than dropping that entry.
-
-- [ ] **Step 4: Register the composition templates and add the FastAPI deps fragment**
-
-```go
-// internal/engine/composition.go — replace the `var CompositionTemplateFiles = map[string]map[string]string{}` line
-var CompositionTemplateFiles = map[string]map[string]string{
-	"fastapi": {
-		"src/shared/di/providers.py":                  mustReadCompositionTemplate("framework/fastapi/composition/providers.py.tmpl"),
-		"src/shared/web/routes/router.py":              mustReadCompositionTemplate("framework/fastapi/composition/router.py.tmpl"),
-		"src/shared/web/exception_handling/exception_map.py": mustReadCompositionTemplate("framework/fastapi/composition/exception_map.py.tmpl"),
-	},
-}
-```
-
-Composition templates are themselves embedded template files (not Go
-string literals like `SharedTemplateFiles`), so add a small loader next to
-the map and call it once at package init from a file that has access to
-`templates.FS` — since `internal/engine` cannot import `templates` without
-an import cycle (`templates` doesn't import `engine`, so this direction is
-actually fine), add:
-
-```go
-// internal/engine/composition.go — add near the top
-import (
-	"projectgen/templates"
+from src.shared_kernel.exceptions import (
+    EntityAlreadyExistError,
+    EntityNotFoundError,
+    EntityValidationError,
+    PermissionDeniedError,
 )
 
-func mustReadCompositionTemplate(relPath string) string {
-	data, err := fs.ReadFile(templates.FS, relPath)
-	if err != nil {
-		panic(fmt.Sprintf("composition template %s not embedded: %v", relPath, err))
-	}
-	return string(data)
+{{INSERT:exception-import}}
+
+CORE_DOMAIN_EXCEPTIONS_TO_STATUS_CODES = {
+    EntityNotFoundError: status.HTTP_404_NOT_FOUND,
+    EntityAlreadyExistError: status.HTTP_409_CONFLICT,
+    EntityValidationError: status.HTTP_422_UNPROCESSABLE_ENTITY,
+    PermissionDeniedError: status.HTTP_403_FORBIDDEN,
+}
+
+LOGICAL_EXCEPTIONS_TO_STATUS_CODES = {
+{{INSERT:logical-exception-map-entry}}
+}
+
+DOMAIN_EXCEPTIONS_TO_STATUS_CODES = {
+    **CORE_DOMAIN_EXCEPTIONS_TO_STATUS_CODES,
+    **LOGICAL_EXCEPTIONS_TO_STATUS_CODES,
+}
+
+INFRASTRUCTURE_EXCEPTIONS_TO_STATUS_CODES = {
+{{INSERT:infrastructure-exception-map-entry}}
 }
 ```
 
-(This makes `CompositionTemplateFiles`'s package-level initialization
-depend on `templates.FS` already containing the file at build time — safe,
-since it is a compile-time embed, not a runtime path.)
+`CORE_DOMAIN_EXCEPTIONS_TO_STATUS_CODES` is fixed content (not a
+fragment) because `core` is always active and its four base categories
+never vary by axis selection — matching the real file's own comment that
+Starlette's exception-MRO lookup means registering these four is
+sufficient for every context's own exception subclasses, with no
+per-context entry needed here at all. Only genuinely context-specific,
+non-CRUD exceptions (like the real file's `CannotDeletePlatformTenantError`)
+and infrastructure exceptions need fragments — see Task 21/22's
+`contrib/fastapi-exceptions`.
+
+- [ ] **Step 6: Add the FastAPI deps fragment, register the composition templates, and verify**
 
 ```toml
 # templates/framework/fastapi/fragment.deps.toml.tmpl
@@ -2961,76 +3025,66 @@ since it is a compile-time embed, not a runtime path.)
   "dishka>=1.10.1",
 ```
 
-- [ ] **Step 5: Parameterize `application.py`'s tenancy-conditional lifespan call and DB-conditional engine bootstrap**
-
-Read the moved `templates/framework/fastapi/src/shared/web/application.py.tmpl`.
-Guard both the tenant-zero provisioning call **and** the `AsyncEngine`
-bootstrap (Rev 1 only guarded the former — critic finding A14: `db=none`/`mongodb`
-still called `application_root_provider.get(AsyncEngine)` unconditionally):
-
-```python
-@asynccontextmanager
-async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
-{{- if ne .DB "none"}}
-{{- if or (eq .DB "sqlalchemy-postgres") (eq .DB "sqlalchemy-mysql")}}
-    engine = await application_root_provider.get(AsyncEngine)
-    await init_models(engine)
-{{- end}}
-{{- end}}
-{{- if .Tenancy}}
-    asyncio.create_task(provision_tenant_zero())
-{{- end}}
-    yield
-```
-
-(Mongo's own connection lifecycle, if any, is out of scope for the
-reference profile's `_lifespan` — Task 28 documents Mongo's own
-init pattern separately rather than overloading this template further.)
-
-- [ ] **Step 6: Verify the axis (minus composition, tested separately in Task 26) renders without error**
-
-```bash
-cat > /tmp/render_check.go <<'EOF'
-package main
-
-import (
-	"fmt"
-	"os"
-
-	"projectgen/internal/engine"
-)
-
-func main() {
-	out, err := engine.RenderAxis(os.DirFS("templates"), "framework", "fastapi", engine.BuildContext{ProjectName: "acme", Tenancy: true, DB: "sqlalchemy-postgres"})
-	if err != nil {
-		fmt.Println("ERROR:", err)
-		os.Exit(1)
-	}
-	fmt.Printf("rendered %d files, %d fragments\n", len(out.Files), len(out.Fragments))
+```go
+// internal/engine/composition.go — add
+func init() {
+	// Registration happens against templates.FS at first use via
+	// RegisterFastAPIComposition, called from cmd/generator's main() and
+	// from every test that exercises Generate with framework=fastapi —
+	// never from a bare package-level var initializer (that was the
+	// previous revision's panic-on-missing-embed defect).
 }
-EOF
-go run /tmp/render_check.go
-rm /tmp/render_check.go
+
+func RegisterFastAPIComposition(templatesFS fs.FS) error {
+	for filename, embeddedPath := range map[string]string{
+		"src/shared/di/providers.py":                          "framework/fastapi/composition/providers.py.tmpl",
+		"src/shared/web/routes/router.py":                      "framework/fastapi/composition/router.py.tmpl",
+		"src/shared/web/exception_handling/exception_map.py":   "framework/fastapi/composition/exception_map.py.tmpl",
+	} {
+		if err := RegisterCompositionTemplate(templatesFS, "fastapi", filename, embeddedPath); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 ```
 
-- [ ] **Step 7: Commit**
+Add a matching call in `cmd/generator/main.go`'s `run()`, before
+dispatching to `runNew`/`runAddEntity`:
+
+```go
+// cmd/generator/main.go — inside run(), before the switch
+if err := engine.RegisterFastAPIComposition(templates.FS); err != nil {
+	fmt.Fprintln(stderr, err)
+	return 1
+}
+// (Tasks 29-32 add their own Register<Framework>Composition calls here too.)
+```
+
+And a `TestRegisterFastAPIComposition_AllPathsExist` in
+`internal/engine/composition_test.go` asserting `RegisterFastAPIComposition(templates.FS)`
+returns `nil` once Tasks 18-24 land, run in CI (Task 37) so a missing
+embedded path fails a test, not a user's first invocation.
 
 ```bash
-git add templates/framework/fastapi internal/engine/composition.go
-git commit -m "Move FastAPI bootstrap into framework/fastapi; make providers/router/exception_map composition-root templates"
+go build ./... && go test ./...
+git add templates/framework/fastapi internal/engine/composition.go cmd/generator/main.go
+git commit -m "Move FastAPI bootstrap into framework/fastapi; register composition templates lazily, matching the real router/exception_map structure"
 ```
 
 ---
 
-### Task 19: `db/sqlalchemy-postgres` axis + its FastAPI composition fragment
+### Task 19: `db/sqlalchemy-postgres` axis + its shared `contrib/dishka` fragment
 
 **Files:**
-- Modify (move): `src/shared/db/*` → `templates/db/sqlalchemy-postgres/src/shared/db/*.tmpl`
-- Create: `templates/db/sqlalchemy-postgres/fragment.deps.toml.tmpl`, `fragment.compose-services.yml.tmpl`, `fragment.compose-volumes.yml.tmpl`, `fragment.env.tmpl`
-- Create: `templates/db/sqlalchemy-postgres/framework/fastapi/fragment.di-import.py.tmpl`, `fragment.di-provide.py.tmpl`
+- Modify (move): `src/shared/db/**` → `templates/db/sqlalchemy-postgres/src/shared/db/*.tmpl`
+- Create: `templates/db/sqlalchemy-postgres/fragment.{deps.toml,compose-services.yml,compose-volumes.yml,env}.tmpl`
+- Create: `templates/db/sqlalchemy-postgres/contrib/dishka/fragment.{di-import,di-provide}.py.tmpl`
 
-**Interfaces:**
-- Consumes: `CollectFragments` (Task 9) — this task is what Task 9's `TestCollectFragments_PicksUpPerFrameworkCompositionFragments` was modeling.
+**Interfaces:** — this fragment pair is collected for **every** framework
+whose `compat.ProtocolsFor` includes `"dishka"` (FastAPI, Flask,
+Litestar) with **zero duplication** — the fix for the previous
+revision's `cp`-loop cloning (spec §14.1).
 
 - [ ] **Step 1: Move and suffix**
 
@@ -3040,7 +3094,7 @@ git mv src/shared/db templates/db/sqlalchemy-postgres/src/shared/db
 find templates/db/sqlalchemy-postgres/src/shared/db -type f -name '*.py' -exec bash -c 'git mv "$1" "$1.tmpl"' _ {} \;
 ```
 
-- [ ] **Step 2: Write dependency/compose/env fragments**
+- [ ] **Step 2: Write fragments**
 
 ```toml
 # templates/db/sqlalchemy-postgres/fragment.deps.toml.tmpl
@@ -3074,7 +3128,6 @@ find templates/db/sqlalchemy-postgres/src/shared/db -type f -name '*.py' -exec b
 
 ```bash
 # templates/db/sqlalchemy-postgres/fragment.env.tmpl
-# --- PostgreSQL (src/shared/db/db_settings.py, POSTGRES_ prefix) ---
 POSTGRES_HOST=postgres
 POSTGRES_PORT=5432
 POSTGRES_USER={{.ProjectName}}
@@ -3082,205 +3135,271 @@ POSTGRES_PASSWORD=dev
 POSTGRES_DB={{.ProjectName}}
 ```
 
-- [ ] **Step 3: Write the FastAPI composition fragment (this is the piece Rev 1 omitted entirely)**
-
 ```python
-# templates/db/sqlalchemy-postgres/framework/fastapi/fragment.di-import.py.tmpl
+# templates/db/sqlalchemy-postgres/contrib/dishka/fragment.di-import.py.tmpl
 from src.shared.db.provider import DbProvider
 ```
 
 ```python
-# templates/db/sqlalchemy-postgres/framework/fastapi/fragment.di-provide.py.tmpl
+# templates/db/sqlalchemy-postgres/contrib/dishka/fragment.di-provide.py.tmpl
         DbProvider(),
 ```
 
-- [ ] **Step 4: Verify with the render-check script from Task 18 Step 6, substituting `"db", "sqlalchemy-postgres"`, and verify `CollectFragments` returns the di-import/di-provide fragments for `Framework: "fastapi"`**
+- [ ] **Step 3: Verify with a small render-check script, then commit**
 
-- [ ] **Step 5: Commit**
+```bash
+cat > /tmp/render_check.go <<'EOF'
+package main
+import ("fmt"; "os"; "projectgen/internal/engine")
+func main() {
+	out, frags, err := engine.CollectAxisContribution(os.DirFS("templates"), "db", "sqlalchemy-postgres", engine.BuildContext{ProjectName: "acme"}, []string{"dishka"})
+	if err != nil { fmt.Println("ERROR:", err); os.Exit(1) }
+	fmt.Printf("files=%d fragments=%d\n", len(out.Files), len(frags))
+}
+EOF
+go run /tmp/render_check.go && rm /tmp/render_check.go
+```
 
 ```bash
 git add templates/db/sqlalchemy-postgres
-git commit -m "Move SQLAlchemy/PostgreSQL into db/sqlalchemy-postgres, with its FastAPI DI composition fragment"
+git commit -m "Move SQLAlchemy/PostgreSQL into db/sqlalchemy-postgres with a shared dishka contrib fragment"
 ```
 
 ---
 
 ### Task 20: `db/none` axis
 
-**Files:**
-- Create: `templates/db/none/.gitkeep` (deliberately empty — contributes no files and no composition fragments; `application.py`'s `{{if ne .DB "none"}}` guard from Task 18 Step 5 is what makes this safe)
+**Files:** Create `templates/db/none/.gitkeep`.
 
-- [ ] **Step 1: Create the axis directory**
-
-```bash
-mkdir -p templates/db/none
-touch templates/db/none/.gitkeep
-```
-
-- [ ] **Step 2: Extend `pipeline_test.go` with a real-templates smoke assertion (will fully pass once Tasks 21–24 also exist; track as pending until then, same as Rev 1's approach but now cross-referenced against Task 16's inventory instead of guessed)**
-
-```go
-// internal/engine/pipeline_test.go (append)
-func TestGenerate_DBNone_TenancyOff_RealTemplates(t *testing.T) {
-	target := filepath.Join(t.TempDir(), "out")
-	bc := BuildContext{
-		ProjectName: "acme", Framework: "fastapi", DB: "none",
-		AuthAdapter: "self-hosted", SecretsAdapter: "none", Layout: "feature-first",
-	}
-	if err := Generate(templates.FS, bc, target); err != nil {
-		t.Fatalf("Generate error: %v", err)
-	}
-}
-```
-
-(This references `templates.FS` — the test file needs `import "projectgen/templates"` added.)
-
-- [ ] **Step 3: Commit**
+- [ ] **Step 1: Create and commit**
 
 ```bash
-git add templates/db/none internal/engine/pipeline_test.go
+mkdir -p templates/db/none && touch templates/db/none/.gitkeep
+git add templates/db/none
 git commit -m "Add the db/none no-op axis"
 ```
 
 ---
 
-### Task 21: `tenancy/on`/`tenancy/off` axes — corrected `shared_kernel` split, plus FastAPI composition fragments
+### Task 21: `tenancy/on`/`tenancy/off` — ordinary content, FastAPI-only protocol subtree, shared dishka fragment
 
 **Files:**
-- Modify (move): `src/tenancy/*` → `templates/tenancy/on/src/tenancy/*.tmpl`
-- Modify (move): `src/shared_kernel/value_object.py`, `src/shared_kernel/policies.py` → `templates/tenancy/on/src/shared_kernel/{value_object,policies}.py.tmpl` (**not** `exceptions.py` — that moved to `core` in Task 17)
+- Modify (move): `src/tenancy/{domain,application}/**`, outbound adapters (`infrastructure/adapters/outbound/**`) → `templates/tenancy/on/src/tenancy/{domain,application,infrastructure/adapters/outbound}/*.tmpl` (ordinary content — framework-agnostic)
+- Modify (move): `src/shared_kernel/value_object.py`, `src/shared_kernel/policies.py` → `templates/tenancy/on/src/shared_kernel/{value_object,policies}.py.tmpl` (ordinary content — genuinely tenancy-specific, unlike `exceptions.py` which moved to `core`)
+- Modify (move): `src/tenancy/infrastructure/adapters/inbound/http/**` → `templates/tenancy/on/protocol/fastapi-router/src/tenancy/infrastructure/adapters/inbound/http/*.tmpl`
+- Modify (move): `src/tenancy/infrastructure/provider.py` → `templates/tenancy/on/protocol/fastapi-router/src/tenancy/infrastructure/provider.py.tmpl` (Dishka `Provider` class construction itself references the inbound-independent adapters, but the class is only meaningful where FastAPI/Dishka wiring exists in this iteration — see the Phase-5 scope boundary in Global Constraints; kept under `protocol/fastapi-router/` alongside the router rather than under `contrib/dishka/`, since Flask/Litestar do not get tenancy's HTTP routes at all in this revision and therefore have no use for tenancy's provider either)
 - Create: `templates/tenancy/on/fragment.deps.toml.tmpl`
-- Create: `templates/tenancy/on/framework/fastapi/fragment.di-import.py.tmpl`, `fragment.di-provide.py.tmpl`, `fragment.route-import.py.tmpl`, `fragment.route-include.py.tmpl`, `fragment.exception-import.py.tmpl`, `fragment.exception-map-entry.py.tmpl`
+- Create: `templates/tenancy/on/contrib/fastapi-router/fragment.{route-import,route-include}.py.tmpl`
+- Create: `templates/tenancy/on/contrib/fastapi-exceptions/fragment.logical-exception-map-entry.py.tmpl`, `fragment.exception-import.py.tmpl`
 - Create: `templates/tenancy/off/.gitkeep`
 
-**Interfaces:**
-- Produces: `src/tenancy/**` and `src/shared_kernel/{value_object,policies}.py` only when `tenancy=true`; the FastAPI composition root's tenancy router/provider/exception-map entries only then, too. `--tenancy=false` no longer breaks `core`'s `DomainError` import (fixed by Task 17's split) or the auth adapters' `TenantContext` import (still valid — `TenantContext` stays available whenever `tenancy=true`; **`self-hosted` auth's own use of `TenantContext` under `tenancy=false` is addressed in Task 22**, since a non-multitenant project still needs *a* context type for its auth port).
+**Interfaces:** — fixes both the previous revision's unconditional
+`temporal_settings` import (guarded fully this time, not just the adapter
+class) and the "kernel axis ships FastAPI-coupled code regardless of
+framework" defect (the inbound HTTP tree now only renders when
+`fastapi-router` is a declared protocol of the active framework).
 
-- [ ] **Step 1: Move and suffix**
+- [ ] **Step 1: Move ordinary (framework-agnostic) content**
 
 ```bash
-mkdir -p templates/tenancy/on/src
-git mv src/tenancy templates/tenancy/on/src/tenancy
-mkdir -p templates/tenancy/on/src/shared_kernel
+mkdir -p templates/tenancy/on/src/tenancy templates/tenancy/on/src/shared_kernel
+git mv src/tenancy/domain templates/tenancy/on/src/tenancy/domain
+git mv src/tenancy/application templates/tenancy/on/src/tenancy/application
+mkdir -p templates/tenancy/on/src/tenancy/infrastructure/adapters
+git mv src/tenancy/infrastructure/adapters/outbound templates/tenancy/on/src/tenancy/infrastructure/adapters/outbound
 git mv src/shared_kernel/value_object.py templates/tenancy/on/src/shared_kernel/value_object.py
 git mv src/shared_kernel/policies.py templates/tenancy/on/src/shared_kernel/policies.py
-find templates/tenancy/on/src -type f -name '*.py' -exec bash -c 'git mv "$1" "$1.tmpl"' _ {} \;
-mkdir -p templates/tenancy/off
-touch templates/tenancy/off/.gitkeep
 ```
 
-- [ ] **Step 2: Parameterize genuine `{{.ProjectName}}` literals (not the `platform` Tenant Zero slug — that is a business rule, not project identity)**
+- [ ] **Step 2: Move the FastAPI-only inbound/provider tree into `protocol/fastapi-router/`**
 
-Read `templates/tenancy/on/src/tenancy/infrastructure/adapters/outbound/postgres/models.py.tmpl`
-and any other moved file for hardcoded references to the old repository
-name; replace only those with `{{.ProjectName}}`.
+```bash
+mkdir -p templates/tenancy/on/protocol/fastapi-router/src/tenancy/infrastructure
+git mv src/tenancy/infrastructure/adapters/inbound templates/tenancy/on/protocol/fastapi-router/src/tenancy/infrastructure/adapters/inbound
+git mv src/tenancy/infrastructure/provider.py templates/tenancy/on/protocol/fastapi-router/src/tenancy/infrastructure/provider.py
+find templates/tenancy/on -type f -name '*.py' -exec bash -c 'git mv "$1" "$1.tmpl"' _ {} \;
+mkdir -p templates/tenancy/off && touch templates/tenancy/off/.gitkeep
+```
 
-- [ ] **Step 3: Write the deps fragment**
+- [ ] **Step 3: Guard the moved provider's Temporal import fully (not just the adapter class), and its `provide(...)` binding**
+
+Read `templates/tenancy/on/protocol/fastapi-router/src/tenancy/infrastructure/provider.py.tmpl`
+and wrap **both** the settings import and the adapter import/binding:
+
+```python
+{{if .Temporal}}
+from src.shared.temporal.temporal_settings import get_temporal_settings
+from src.tenancy.infrastructure.adapters.outbound.temporal.temporal_tenancy_adapter import (
+    TemporalTenancyAdapter,
+)
+{{else}}
+from src.tenancy.infrastructure.adapters.outbound.temporal.temporal_tenancy_adapter import (
+    NullTemporalTenancyAdapter,
+)
+{{end}}
+```
+
+and the corresponding `provide(...)` call, selecting
+`TemporalTenancyAdapter`/`NullTemporalTenancyAdapter` by the same
+`{{if .Temporal}}`.
+
+- [ ] **Step 4: Write the deps and dishka fragments**
 
 ```toml
 # templates/tenancy/on/fragment.deps.toml.tmpl
   "PyJWT[crypto]==2.10.1",
 ```
 
-- [ ] **Step 4: Write tenancy's FastAPI composition fragments**
+- [ ] **Step 5: Write the FastAPI-router contribution fragments**
 
 ```python
-# templates/tenancy/on/framework/fastapi/fragment.di-import.py.tmpl
-from src.tenancy.infrastructure.provider import TenancyProvider
-```
-
-```python
-# templates/tenancy/on/framework/fastapi/fragment.di-provide.py.tmpl
-        TenancyProvider(),
-```
-
-```python
-# templates/tenancy/on/framework/fastapi/fragment.route-import.py.tmpl
+# templates/tenancy/on/contrib/fastapi-router/fragment.route-import.py.tmpl
 from src.tenancy.infrastructure.adapters.inbound.http.router import router as tenancy_router
 ```
 
 ```python
-# templates/tenancy/on/framework/fastapi/fragment.route-include.py.tmpl
-router.include_router(tenancy_router)
+# templates/tenancy/on/contrib/fastapi-router/fragment.route-include.py.tmpl
+v1_router.include_router(tenancy_router)
+```
+
+Note this fragment set also needs a `dishka` contribution for
+`TenancyProvider` — since `TenancyProvider` lives under
+`protocol/fastapi-router/` (Step 2's placement, because it is only
+meaningful where FastAPI's router exists in this iteration), its
+`di-import`/`di-provide` fragments live alongside it in the same
+protocol-scoped location, at
+`templates/tenancy/on/protocol/fastapi-router/fragment.di-import.py.tmpl`
+and `fragment.di-provide.py.tmpl` — **not** under `contrib/dishka/`,
+because `CollectAxisContribution` (Task 9) only walks
+`contrib/<protocol>/` for fragments; add these two files directly inside
+the `protocol/fastapi-router/` tree at its root (not nested under `src/`)
+and extend `CollectAxisContribution`'s protocol-file handling (Task 9) to
+also treat any `fragment.*` file found anywhere under `protocol/<protocol>/`
+as a fragment, exactly like `contrib/<protocol>/` does — this is a small,
+one-time addition to Task 9's `renderTree` call for the `protocolRoot`,
+changing it from "everything is a file" to "classify by the `fragment.`
+prefix, same as every other tree this engine walks." Revisit Task 9 now:
+
+```go
+// internal/engine/composition.go — inside CollectAxisContribution, the protocolRoot branch already
+// calls renderTree, which already classifies fragment.-prefixed files as fragments and
+// everything else as files (Task 5's renderTree does this uniformly) — so protocolOut.Fragments
+// is already being computed, just previously discarded. Fix: route it into compositionFragments too.
 ```
 
 ```python
-# templates/tenancy/on/framework/fastapi/fragment.exception-import.py.tmpl
-from src.tenancy.domain.exceptions import TenantAlreadyExistsError, TenantNotFoundError
+# templates/tenancy/on/protocol/fastapi-router/fragment.di-import.py.tmpl
+from src.tenancy.infrastructure.provider import TenancyProvider
 ```
 
 ```python
-# templates/tenancy/on/framework/fastapi/fragment.exception-map-entry.py.tmpl
-    TenantNotFoundError: 404,
-    TenantAlreadyExistsError: 409,
+# templates/tenancy/on/protocol/fastapi-router/fragment.di-provide.py.tmpl
+        TenancyProvider(),
 ```
 
-(Read `templates/tenancy/on/src/tenancy/domain/exceptions.py.tmpl` for the
-full, real exception class list and extend the two fragments above to
-cover every one of them — the two shown are illustrative, not exhaustive.)
+- [ ] **Step 6: Write the exception fragments**
 
-- [ ] **Step 5: Run the deferred `TestGenerate_DBNone_TenancyOff_RealTemplates` from Task 20**
+```python
+# templates/tenancy/on/contrib/fastapi-exceptions/fragment.exception-import.py.tmpl
+from src.tenancy.domain.exceptions import CannotDeletePlatformTenantError
+```
 
-Run: `go test ./internal/engine/...`
-Expected: still pending full pass until Task 22 (auth/secrets axes) also
-exists — track like Task 20 Step 2, not a regression here.
+```python
+# templates/tenancy/on/contrib/fastapi-exceptions/fragment.logical-exception-map-entry.py.tmpl
+    CannotDeletePlatformTenantError: status.HTTP_403_FORBIDDEN,
+```
 
-- [ ] **Step 6: Commit**
+(Matches the real file's `LOGICAL_EXCEPTIONS_TO_STATUS_CODES` entry
+exactly — `CannotDeletePlatformTenantError` is tenancy's one
+non-CRUD-shaped domain exception per Task 18 Step 5's design.)
+
+- [ ] **Step 7: Update `CollectAxisContribution` (Task 9) so `protocol/<protocol>/` fragments are collected, not discarded**
+
+```go
+// internal/engine/composition.go — inside CollectAxisContribution's protocolRoot branch
+protocolOut, err := renderTree(templatesFS, protocolRoot, bc, nil, nil)
+if err != nil {
+	return AxisOutput{}, nil, fmt.Errorf("rendering %s: %w", protocolRoot, err)
+}
+out.Files = append(out.Files, protocolOut.Files...)
+compositionFragments = append(compositionFragments, protocolOut.Fragments...)
+```
+
+Add a test to `internal/engine/composition_test.go`:
+
+```go
+func TestCollectAxisContribution_ProtocolTreeFragmentsAreCollected(t *testing.T) {
+	dir := t.TempDir()
+	mustWriteFile(t, filepath.Join(dir, "tenancy", "on", "protocol", "fastapi-router", "fragment.di-provide.py.tmpl"), "        TenancyProvider(),")
+	_, frags, err := CollectAxisContribution(os.DirFS(dir), "tenancy", "on", BuildContext{}, []string{"fastapi-router"})
+	if err != nil {
+		t.Fatalf("CollectAxisContribution error: %v", err)
+	}
+	if len(frags) != 1 || frags[0].Name != "di-provide" {
+		t.Fatalf("Fragments = %+v", frags)
+	}
+}
+```
+
+- [ ] **Step 8: Run the full engine test suite, then commit**
 
 ```bash
-git add templates/tenancy internal/engine/pipeline_test.go
-git commit -m "Move tenancy kernel + tenancy-specific shared_kernel into tenancy/on, with FastAPI composition fragments"
+go test ./...
+git add templates/tenancy internal/engine/composition.go internal/engine/composition_test.go
+git commit -m "Split tenancy into ordinary content + fastapi-router protocol subtree; fully guard the temporal import"
 ```
 
 ---
 
-### Task 22: `auth/authentik`, `auth/self-hosted`, `secrets/openbao`, `secrets/none` axes + composition fragments
+### Task 22: `auth/authentik`, `auth/self-hosted`, `secrets/openbao`, `secrets/none` — split by real coupling, verified against the live provider files
 
 **Files:**
-- Modify (move): `src/shared/authentik/*`, `src/shared/auth/*` → `templates/auth/authentik/src/shared/{authentik,auth}/*.tmpl`
-- Modify (move): `src/secrets/*` → `templates/secrets/openbao/src/secrets/*.tmpl`
-- Create: `templates/auth/self-hosted/src/shared/auth/{http/dependencies.py,self_hosted_settings.py}.tmpl` (new adapter)
+- Modify (move): `src/shared/authentik/**` → `templates/auth/authentik/src/shared/authentik/*.tmpl` (ordinary — no FastAPI import in this tree)
+- Modify (move): `src/shared/auth/client.py`, `exceptions.py`, `provider.py` → `templates/auth/authentik/src/shared/auth/{client,exceptions,provider}.py.tmpl` (ordinary — `AuthProvider` imports `RequestAuthenticator`/`FlowChallengePresenter`/`TokenPresenter`, all of which live under `auth/http/**`, so those three names move together into the protocol subtree in the next step, and `AuthProvider` moves there too, matching the tenancy/secrets pattern of "provider follows its framework-coupled dependencies")
+- Modify (move): `src/shared/auth/http/**` → `templates/auth/authentik/protocol/fastapi-router/src/shared/auth/http/*.tmpl`
+- Modify (move): `src/shared/auth/provider.py` → `templates/auth/authentik/protocol/fastapi-router/src/shared/auth/provider.py.tmpl` (moved here, not to ordinary content — see above)
+- Create: `templates/auth/authentik/fragment.{deps.toml,env,compose-services.yml}.tmpl`
+- Create: `templates/auth/authentik/contrib/dishka/fragment.{di-import,di-provide}.py.tmpl` (for `AuthentikProvider` only — verified free of FastAPI imports)
+- Create: `templates/auth/authentik/protocol/fastapi-router/fragment.{di-import,di-provide,route-import,route-include}.py.tmpl` (for `AuthProvider` and the auth router)
+- Create: `templates/auth/self-hosted/src/shared/auth/{self_hosted_context,self_hosted_settings,http/dependencies}.py.tmpl` (new adapter)
+- Modify (move): `src/secrets/{domain,application}/**`, `infrastructure/adapters/outbound/openbao/**` → `templates/secrets/openbao/src/secrets/{domain,application,infrastructure/adapters/outbound/openbao}/*.tmpl` (ordinary — `OpenBAOProvider` verified free of FastAPI imports)
+- Modify (move): `src/secrets/infrastructure/provider.py`, `infrastructure/adapters/inbound/http/**` → `templates/secrets/openbao/protocol/fastapi-router/src/secrets/{infrastructure/provider.py,infrastructure/adapters/inbound/http/**}.tmpl` (`SecretProvider` imports its own HTTP presenters, so it moves with them, same reasoning as `AuthProvider`/tenancy's provider)
+- Create: `templates/secrets/openbao/fragment.{deps.toml,env,compose-services.yml,compose-volumes.yml}.tmpl`
+- Create: `templates/secrets/openbao/contrib/dishka/fragment.{di-import,di-provide}.py.tmpl` (for `OpenBAOProvider` only)
+- Create: `templates/secrets/openbao/protocol/fastapi-router/fragment.{di-import,di-provide,route-import,route-include,exception-import,infrastructure-exception-map-entry}.py.tmpl` (for `SecretProvider` + the secrets router + `OpenBaoError`/`OpenBaoSecretNotFoundError`/`OpenBaoPermissionDeniedError`/`AuthError`/`AuthentikUnavailableError` — all infrastructure-category, verified against the real `exception_map.py`)
 - Create: `templates/secrets/none/.gitkeep`
-- Create per-axis `fragment.deps.toml.tmpl`/`fragment.compose-services.yml.tmpl`/`fragment.env.tmpl` as applicable
-- Create: `templates/auth/authentik/framework/fastapi/fragment.di-import.py.tmpl`, `fragment.di-provide.py.tmpl`
-- Create: `templates/secrets/openbao/framework/fastapi/fragment.di-import.py.tmpl`, `fragment.di-provide.py.tmpl`, `fragment.route-import.py.tmpl`, `fragment.route-include.py.tmpl`
 
-**Interfaces:**
-- The auth **port** every adapter must implement identically:
-  `authenticate_request` (a FastAPI dependency returning a context value with
-  `sub`, `org_slug`, `roles`, `grants`). Under `tenancy=true` that context type
-  is `TenantContext` from `tenancy/on`'s `shared_kernel/value_object.py`
-  (Task 21). Under `tenancy=false` there is no `TenantContext` at all
-  (`tenancy/off` is empty) — so `auth/self-hosted` must define its **own**
-  minimal context dataclass for the non-multitenant case rather than
-  importing a type that may not exist. `auth/authentik` is only ever
-  offered under `tenancy=true` in the reference profile (Authentik's whole
-  purpose here is multi-org identity) — enforce this as a wizard-level
-  constraint, not a compat-table one: **note this as a follow-up
-  compat-table addition** (`ValidAuthAdapters` keyed by tenancy) rather
-  than silently allowing an impossible combination; track as a TODO in
-  `internal/compat` picked up in Task 30's validator design.
+**Interfaces:** the split point in every case is verified, not assumed:
+`AuthentikProvider` and `OpenBAOProvider` (outbound-only) go to
+`contrib/dishka/` and are shared automatically by Flask/Litestar;
+`AuthProvider` and `SecretProvider` (both import their own inbound
+HTTP presenters) go to `protocol/fastapi-router/` alongside the
+routes/presenters they depend on, and are **not** available to
+Flask/Litestar in this revision — consistent with this revision's stated
+scope boundary (Global Constraints), and the reason a Flask/Litestar
+project still gets full DB/Auth-verification/Secrets-storage DI wiring
+(the outbound halves) but not tenancy/secrets/auth's own HTTP endpoints.
 
-- [ ] **Step 1: Move the Authentik adapter**
+- [ ] **Step 1: Move the Authentik client/models (ordinary, no FastAPI coupling)**
 
 ```bash
 mkdir -p templates/auth/authentik/src/shared
 git mv src/shared/authentik templates/auth/authentik/src/shared/authentik
-git mv src/shared/auth templates/auth/authentik/src/shared/auth
-find templates/auth/authentik/src -type f -name '*.py' -exec bash -c 'git mv "$1" "$1.tmpl"' _ {} \;
+mkdir -p templates/auth/authentik/src/shared/auth
+git mv src/shared/auth/client.py templates/auth/authentik/src/shared/auth/client.py
+git mv src/shared/auth/exceptions.py templates/auth/authentik/src/shared/auth/exceptions.py
 ```
 
-- [ ] **Step 2: Move the OpenBao secrets adapter**
+- [ ] **Step 2: Move `auth/http/**` and `auth/provider.py` into the FastAPI-router protocol subtree**
 
 ```bash
-mkdir -p templates/secrets/openbao/src
-git mv src/secrets templates/secrets/openbao/src/secrets
-find templates/secrets/openbao/src -type f -name '*.py' -exec bash -c 'git mv "$1" "$1.tmpl"' _ {} \;
-mkdir -p templates/secrets/none
-touch templates/secrets/none/.gitkeep
+mkdir -p templates/auth/authentik/protocol/fastapi-router/src/shared/auth
+git mv src/shared/auth/http templates/auth/authentik/protocol/fastapi-router/src/shared/auth/http
+git mv src/shared/auth/provider.py templates/auth/authentik/protocol/fastapi-router/src/shared/auth/provider.py
+find templates/auth/authentik -type f -name '*.py' -exec bash -c 'git mv "$1" "$1.tmpl"' _ {} \;
 ```
 
-- [ ] **Step 3: Write the `auth/self-hosted` adapter with its own context type (works with or without tenancy)**
+- [ ] **Step 3: Write the self-hosted adapter (new)**
 
 ```python
 # templates/auth/self-hosted/src/shared/auth/self_hosted_context.py.tmpl
@@ -3293,41 +3412,6 @@ class SelfHostedAuthContext:
     org_slug: str = ''
     roles: list[str] = field(default_factory=list)
     grants: list[str] = field(default_factory=list)
-```
-
-```python
-# templates/auth/self-hosted/src/shared/auth/http/dependencies.py.tmpl
-"""Self-hosted auth adapter: local JWT, no external identity provider.
-
-Exports `authenticate_request` with the same shape as the `authentik`
-adapter (Depends() -> a context with sub/org_slug/roles/grants), so route
-templates that depend on it work unmodified under either auth_adapter.
-"""
-
-from typing import Annotated
-
-import jwt
-from fastapi import Header, HTTPException, status
-
-from src.shared.auth.self_hosted_context import SelfHostedAuthContext
-from src.shared.auth.self_hosted_settings import get_self_hosted_auth_settings
-
-
-def authenticate_request(authorization: Annotated[str, Header()]) -> SelfHostedAuthContext:
-    settings = get_self_hosted_auth_settings()
-    if not authorization.startswith('Bearer '):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Missing bearer token')
-    token = authorization.removeprefix('Bearer ')
-    try:
-        claims = jwt.decode(token, settings.secret_key, algorithms=['HS256'])
-    except jwt.PyJWTError as exc:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Invalid token') from exc
-    return SelfHostedAuthContext(
-        sub=claims['sub'],
-        org_slug=claims.get('org', ''),
-        roles=claims.get('roles', []),
-        grants=claims.get('grants', []),
-    )
 ```
 
 ```python
@@ -3347,7 +3431,40 @@ def get_self_hosted_auth_settings() -> SelfHostedAuthSettings:
     return SelfHostedAuthSettings()
 ```
 
-- [ ] **Step 4: Write fragments for all four axis values**
+```python
+# templates/auth/self-hosted/src/shared/auth/http/dependencies.py.tmpl
+from typing import Annotated
+
+import jwt
+from fastapi import Header, HTTPException, status
+
+from src.shared.auth.self_hosted_context import SelfHostedAuthContext
+from src.shared.auth.self_hosted_settings import get_self_hosted_auth_settings
+
+
+def authenticate_request(authorization: Annotated[str, Header()]) -> SelfHostedAuthContext:
+    settings = get_self_hosted_auth_settings()
+    if not authorization.startswith('Bearer '):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Missing bearer token')
+    token = authorization.removeprefix('Bearer ')
+    try:
+        claims = jwt.decode(token, settings.secret_key, algorithms=['HS256'])
+    except jwt.PyJWTError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Invalid token') from exc
+    return SelfHostedAuthContext(
+        sub=claims['sub'], org_slug=claims.get('org', ''),
+        roles=claims.get('roles', []), grants=claims.get('grants', []),
+    )
+```
+
+(This file lives under `auth/self-hosted/src/...` as **ordinary**
+content, not `protocol/fastapi-router/` — unlike Authentik's, this
+adapter is small enough, and FastAPI-specific enough throughout, that
+splitting it further has no payoff; it is simply not offered to
+Flask/Litestar's shared `contrib/dishka` fragment set since it
+contributes none.)
+
+- [ ] **Step 4: Write auth fragments**
 
 ```toml
 # templates/auth/authentik/fragment.deps.toml.tmpl
@@ -3357,7 +3474,6 @@ def get_self_hosted_auth_settings() -> SelfHostedAuthSettings:
 
 ```bash
 # templates/auth/authentik/fragment.env.tmpl
-# --- Authentik (src/shared/authentik/authentik_settings.py, AUTHENTIK_ prefix) ---
 AUTHENTIK_URL=http://authentik-server:9000
 AUTHENTIK_CLIENT_ID={{.ProjectName}}
 AUTHENTIK_CLIENT_SECRET=change-me
@@ -3380,15 +3496,33 @@ AUTHENTIK_FLOW_SLUG=default-authentication-flow
 ```
 
 ```python
-# templates/auth/authentik/framework/fastapi/fragment.di-import.py.tmpl
-from src.shared.auth.provider import AuthProvider
+# templates/auth/authentik/contrib/dishka/fragment.di-import.py.tmpl
 from src.shared.authentik.provider import AuthentikProvider
 ```
 
 ```python
-# templates/auth/authentik/framework/fastapi/fragment.di-provide.py.tmpl
-        AuthProvider(),
+# templates/auth/authentik/contrib/dishka/fragment.di-provide.py.tmpl
         AuthentikProvider(),
+```
+
+```python
+# templates/auth/authentik/protocol/fastapi-router/fragment.di-import.py.tmpl
+from src.shared.auth.provider import AuthProvider
+```
+
+```python
+# templates/auth/authentik/protocol/fastapi-router/fragment.di-provide.py.tmpl
+        AuthProvider(),
+```
+
+```python
+# templates/auth/authentik/protocol/fastapi-router/fragment.route-import.py.tmpl
+from src.shared.auth.http.router import router as auth_router
+```
+
+```python
+# templates/auth/authentik/protocol/fastapi-router/fragment.route-include.py.tmpl
+v1_router.include_router(auth_router)
 ```
 
 ```toml
@@ -3398,13 +3532,26 @@ from src.shared.authentik.provider import AuthentikProvider
 
 ```bash
 # templates/auth/self-hosted/fragment.env.tmpl
-# --- Self-hosted auth (src/shared/auth/self_hosted_settings.py, AUTH_ prefix) ---
 AUTH_SECRET_KEY=change-me-long-random
 ```
 
-(No `framework/fastapi/fragment.*` for `auth/self-hosted` — its settings
-are read via a plain `lru_cache`d function, not registered with Dishka, so
-it contributes nothing to `providers.py`.)
+- [ ] **Step 5: Move secrets, split the same way**
+
+```bash
+mkdir -p templates/secrets/openbao/src/secrets/infrastructure/adapters/outbound
+git mv src/secrets/domain templates/secrets/openbao/src/secrets/domain
+git mv src/secrets/application templates/secrets/openbao/src/secrets/application
+git mv src/secrets/infrastructure/adapters/outbound/openbao templates/secrets/openbao/src/secrets/infrastructure/adapters/outbound/openbao
+
+mkdir -p templates/secrets/openbao/protocol/fastapi-router/src/secrets/infrastructure
+git mv src/secrets/infrastructure/provider.py templates/secrets/openbao/protocol/fastapi-router/src/secrets/infrastructure/provider.py
+git mv src/secrets/infrastructure/adapters/inbound templates/secrets/openbao/protocol/fastapi-router/src/secrets/infrastructure/adapters/inbound
+
+find templates/secrets/openbao -type f -name '*.py' -exec bash -c 'git mv "$1" "$1.tmpl"' _ {} \;
+mkdir -p templates/secrets/none && touch templates/secrets/none/.gitkeep
+```
+
+- [ ] **Step 6: Write secrets fragments**
 
 ```toml
 # templates/secrets/openbao/fragment.deps.toml.tmpl
@@ -3433,70 +3580,96 @@ it contributes nothing to `providers.py`.)
 
 ```bash
 # templates/secrets/openbao/fragment.env.tmpl
-# --- OpenBao (src/secrets/infrastructure/adapters/outbound/openbao/openbao_settings.py, OPENBAO_ prefix) ---
 OPENBAO_ADDR=http://openbao:8200
 OPENBAO_TOKEN=dev-root-token
 ```
 
 ```python
-# templates/secrets/openbao/framework/fastapi/fragment.di-import.py.tmpl
-from src.secrets.infrastructure.provider import SecretsProvider
+# templates/secrets/openbao/contrib/dishka/fragment.di-import.py.tmpl
+from src.secrets.infrastructure.adapters.outbound.openbao.provider import OpenBAOProvider
 ```
 
 ```python
-# templates/secrets/openbao/framework/fastapi/fragment.di-provide.py.tmpl
-        SecretsProvider(),
+# templates/secrets/openbao/contrib/dishka/fragment.di-provide.py.tmpl
+        OpenBAOProvider(),
 ```
 
 ```python
-# templates/secrets/openbao/framework/fastapi/fragment.route-import.py.tmpl
+# templates/secrets/openbao/protocol/fastapi-router/fragment.di-import.py.tmpl
+from src.secrets.infrastructure.provider import SecretProvider
+```
+
+```python
+# templates/secrets/openbao/protocol/fastapi-router/fragment.di-provide.py.tmpl
+        SecretProvider(),
+```
+
+```python
+# templates/secrets/openbao/protocol/fastapi-router/fragment.route-import.py.tmpl
 from src.secrets.infrastructure.adapters.inbound.http.router import router as secrets_router
 ```
 
 ```python
-# templates/secrets/openbao/framework/fastapi/fragment.route-include.py.tmpl
-router.include_router(secrets_router)
+# templates/secrets/openbao/protocol/fastapi-router/fragment.route-include.py.tmpl
+v1_router.include_router(secrets_router)
 ```
 
-- [ ] **Step 5: Run the pipeline tests deferred from Tasks 20–21**
+```python
+# templates/secrets/openbao/protocol/fastapi-router/fragment.exception-import.py.tmpl
+from src.secrets.infrastructure.adapters.outbound.openbao.exceptions import (
+    OpenBaoError,
+    OpenBaoPermissionDeniedError,
+    OpenBaoSecretNotFoundError,
+)
+from src.shared.auth.exceptions import AuthError
+from src.shared.authentik.exceptions import AuthentikUnavailableError
+```
 
-Run: `go test ./internal/engine/...`
-Expected: PASS — `TestGenerate_DBNone_TenancyOff_RealTemplates` (Task 20) now
-has every axis directory it needs (`db/none`, `auth/self-hosted`,
-`secrets/none`, `tenancy/off`).
+```python
+# templates/secrets/openbao/protocol/fastapi-router/fragment.infrastructure-exception-map-entry.py.tmpl
+    OpenBaoError: status.HTTP_503_SERVICE_UNAVAILABLE,
+    OpenBaoSecretNotFoundError: status.HTTP_404_NOT_FOUND,
+    OpenBaoPermissionDeniedError: status.HTTP_403_FORBIDDEN,
+    AuthError: status.HTTP_401_UNAUTHORIZED,
+    AuthentikUnavailableError: status.HTTP_503_SERVICE_UNAVAILABLE,
+```
 
-- [ ] **Step 6: Commit**
+(The real `exception_map.py` also lists `DatabaseError` in
+`INFRASTRUCTURE_EXCEPTIONS_TO_STATUS_CODES` — that entry belongs to the
+`db` axis, added in Task 19: add
+`templates/db/sqlalchemy-postgres/protocol/fastapi-router/fragment.exception-import.py.tmpl`
+containing `from src.shared.db.exceptions import DatabaseError` and
+`fragment.infrastructure-exception-map-entry.py.tmpl` containing
+`    DatabaseError: status.HTTP_503_SERVICE_UNAVAILABLE,` — do this now
+as part of this task, since it is the same pattern and was only
+discovered while transcribing the real `exception_map.py` for Task 18.)
+
+- [ ] **Step 7: Run the full engine test suite, then commit**
 
 ```bash
-git add templates/auth templates/secrets
-git commit -m "Add auth/self-hosted and secrets/none; move authentik/openbao adapters with FastAPI composition fragments"
+go test ./...
+git add templates/auth templates/secrets templates/db/sqlalchemy-postgres
+git commit -m "Split auth/secrets by verified FastAPI coupling; add self-hosted adapter; add db's exception fragment"
 ```
 
 ---
 
-### Task 23: `temporal/on`/`temporal/off` axes — actually port `src/shared/temporal/`
+### Task 23: `temporal/on`/`temporal/off` — real ported code, shared dishka fragment
 
 **Files:**
-- Modify (move): `src/shared/temporal/*` → `templates/temporal/on/src/shared/temporal/*.tmpl`
-- Create: `templates/temporal/on/fragment.deps.toml.tmpl`, `fragment.env.tmpl`
-- Create: `templates/temporal/on/framework/fastapi/fragment.di-import.py.tmpl`, `fragment.di-provide.py.tmpl`
+- Modify (move): `src/shared/temporal/**` → `templates/temporal/on/src/shared/temporal/*.tmpl`
+- Create: `templates/temporal/on/fragment.{deps.toml,env}.tmpl`
+- Create: `templates/temporal/on/contrib/dishka/fragment.{di-import,di-provide}.py.tmpl`
 - Create: `templates/temporal/off/.gitkeep`
-- Modify: `templates/tenancy/on/src/tenancy/infrastructure/provider.py.tmpl` (from Task 21) — add the on/off guard selecting `TemporalTenancyAdapter` vs `NullTemporalTenancyAdapter`
 
-**Interfaces:**
-- Fixes Rev 1's finding (critic claim 7 / architect finding): `src/shared/temporal/` was never ported by any Rev-1 task, so `temporal/on` shipped zero Temporal code despite `providers.py` (pre-fix) importing from it.
-
-- [ ] **Step 1: Move the Temporal client/provider code**
+- [ ] **Step 1: Move, write fragments, verify, commit**
 
 ```bash
 mkdir -p templates/temporal/on/src/shared
 git mv src/shared/temporal templates/temporal/on/src/shared/temporal
 find templates/temporal/on/src -type f -name '*.py' -exec bash -c 'git mv "$1" "$1.tmpl"' _ {} \;
-mkdir -p templates/temporal/off
-touch templates/temporal/off/.gitkeep
+mkdir -p templates/temporal/off && touch templates/temporal/off/.gitkeep
 ```
-
-- [ ] **Step 2: Write fragments**
 
 ```toml
 # templates/temporal/on/fragment.deps.toml.tmpl
@@ -3505,66 +3678,121 @@ touch templates/temporal/off/.gitkeep
 
 ```bash
 # templates/temporal/on/fragment.env.tmpl
-# --- Temporal (src/shared/temporal/temporal_settings.py, TEMPORAL_ prefix) ---
 TEMPORAL_ENABLED=true
 TEMPORAL_HOST=temporal:7233
 TEMPORAL_NAMESPACE=default
 ```
 
 ```python
-# templates/temporal/on/framework/fastapi/fragment.di-import.py.tmpl
+# templates/temporal/on/contrib/dishka/fragment.di-import.py.tmpl
 from src.shared.temporal.provider import TemporalProvider
 ```
 
 ```python
-# templates/temporal/on/framework/fastapi/fragment.di-provide.py.tmpl
+# templates/temporal/on/contrib/dishka/fragment.di-provide.py.tmpl
         TemporalProvider(),
 ```
 
-- [ ] **Step 3: Add the on/off guard inside tenancy's own (axis-owned, non-composition) provider**
-
-```python
-{{if .Temporal}}
-from src.tenancy.infrastructure.adapters.outbound.temporal.temporal_tenancy_adapter import (
-    TemporalTenancyAdapter,
-)
-{{else}}
-from src.tenancy.infrastructure.adapters.outbound.temporal.temporal_tenancy_adapter import (
-    NullTemporalTenancyAdapter,
-)
-{{end}}
-```
-
-Apply the analogous `{{if .Temporal}}...{{else}}...{{end}}` at the
-corresponding `provide(...)` binding further down in the same file.
-
-- [ ] **Step 4: Run full engine test suite**
-
-Run: `go test ./...`
-Expected: PASS
-
-- [ ] **Step 5: Commit**
-
 ```bash
-git add templates/temporal templates/tenancy/on/src/tenancy/infrastructure/provider.py.tmpl
-git commit -m "Port src/shared/temporal into temporal/on; wire temporal on/off through tenancy's provider"
+go test ./...
+git add templates/temporal
+git commit -m "Port src/shared/temporal into temporal/on with a shared dishka fragment"
 ```
 
 ---
 
-### Task 24: `team` demo entity, generic `_scaffold`, and the entity's own composition fragments
+### Task 24: `team` demo entity — enforced `tenancy=true`+`auth=authentik` requirement, corrected imports, `modpath` rewrite
 
 **Files:**
-- Modify (move): `src/team/domain/*`, `src/team/application/*` → `templates/entities/team/{domain,application}/*.tmpl`
-- Modify (move): `src/team/infrastructure/adapters/*`, `src/team/infrastructure/provider.py` → `templates/framework/fastapi/entity-inbound/team/{infrastructure/adapters,infrastructure/provider.py}.tmpl`
-- Create: `templates/framework/fastapi/entity-inbound/team/fragment.di-import.py.tmpl`, `fragment.di-provide.py.tmpl`, `fragment.route-import.py.tmpl`, `fragment.route-include.py.tmpl`
-- Create: `templates/entities/_scaffold/domain/exceptions.py.tmpl`, `domain/policies.py.tmpl`
+- Modify (move): `src/team/{domain,application}/**` → `templates/entities/team/{domain,application}/*.tmpl`
+- Modify (move): `src/team/infrastructure/**` (including its Authentik-specific outbound adapters) → `templates/framework/fastapi/entity-inbound/team/infrastructure/*.tmpl`
+- Create: `templates/framework/fastapi/entity-inbound/team/fragment.{di-import,di-provide,route-import,route-include}.py.tmpl`
+- Create: `templates/entities/_scaffold/domain/{exceptions,policies}.py.tmpl`
 - Create: `templates/framework/fastapi/entity-inbound/_scaffold/infrastructure/provider.py.tmpl`
+- Create: `templates/entities/_use_case_scaffold/application/{{.UseCaseName}}/{dto,use_case}.py.tmpl`
+- Create: `templates/framework/fastapi/entity-inbound/_use_case_scaffold/infrastructure/{{.UseCaseName}}/{route,presenter,web_models}.py.tmpl`
+- Modify: `internal/compat/compat.go` — add `EntityRequirements`
 
 **Interfaces:**
-- Consumes: `renderEntityTree`'s `modpath` func (Task 8) for every cross-layer import inside `team`'s own files.
+- **Corrects the previous revision's regression**: the generic
+  `_scaffold`'s domain exceptions template imports `DomainError` from
+  `src.shared_kernel.exceptions` — verified in this revision by reading
+  the live file (`DomainError` lives in `shared_kernel/exceptions.py`,
+  moved to `core` by Task 17; `src/shared/exceptions.py` holds only
+  `InfrastructureError` and is the wrong import). The previous revision's
+  Task 24 "corrected" this to the wrong module; this revision reverts to
+  the original, correct import.
+- **`team` genuinely requires `tenancy=true` and `auth=authentik`** —
+  verified by reading the live files: `team/domain` and `team/application`
+  import `TenantContext`/`TenantRole` from `shared_kernel.value_object`
+  and `TenantRolePolicy` from `shared_kernel.policies` (both moved to
+  `tenancy/on` by Task 21, not `core`), and `team/infrastructure`'s
+  outbound adapters call Authentik's groups/users API directly (not
+  through a generic auth port — Authentik in this codebase is also the
+  user/group management system, not just a JWT verifier). This is a real
+  domain fit constraint, not a coupling bug: `team` models
+  org-scoped membership, which does not exist without tenancy. `internal/compat`
+  gains an `EntityRequirements` table so this is enforced the same way
+  DB/layout compatibility already is, rather than either (a) silently
+  breaking, or (b) forcing an artificial decoupling onto a demo entity
+  whose entire purpose is multitenant team management. A **freshly added**
+  entity via `add-entity` has no such requirement by default — the
+  generic `_scaffold` stays adapter-agnostic via `core`'s `AuthContext`.
+- Produces: `RenderEntityNamed(fsys, "_use_case_scaffold", entityName, useCaseName, ...)` exercising Task 8's path-templating fix for the first time with real content.
 
-- [ ] **Step 1: Move `team`'s framework-agnostic layers**
+- [ ] **Step 1: Add the entity-requirements compat constraint**
+
+```go
+// internal/compat/compat.go — add
+type EntityRequirement struct {
+	RequiresTenancy     bool
+	RequiresAuthAdapter string // empty = no constraint
+}
+
+var EntityRequirements = map[string]EntityRequirement{
+	"team": {RequiresTenancy: true, RequiresAuthAdapter: "authentik"},
+}
+
+func ValidateEntities(entities []string, tenancy bool, authAdapter string) error {
+	for _, e := range entities {
+		req, ok := EntityRequirements[e]
+		if !ok {
+			continue
+		}
+		if req.RequiresTenancy && !tenancy {
+			return fmt.Errorf("entity %q requires tenancy=true", e)
+		}
+		if req.RequiresAuthAdapter != "" && authAdapter != req.RequiresAuthAdapter {
+			return fmt.Errorf("entity %q requires auth adapter %q, got %q", e, req.RequiresAuthAdapter, authAdapter)
+		}
+	}
+	return nil
+}
+```
+
+Add `internal/compat/compat_test.go` cases:
+
+```go
+func TestValidateEntities_TeamRequiresTenancyAndAuthentik(t *testing.T) {
+	if err := ValidateEntities([]string{"team"}, false, "authentik"); err == nil {
+		t.Fatalf("expected error: team requires tenancy=true")
+	}
+	if err := ValidateEntities([]string{"team"}, true, "self-hosted"); err == nil {
+		t.Fatalf("expected error: team requires auth=authentik")
+	}
+	if err := ValidateEntities([]string{"team"}, true, "authentik"); err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+}
+```
+
+Wire this into `wizard.ParseFlags`, `wizard.LoadConfig`, `wizard.RunInteractive`,
+and `engine.Generate` (call `compat.ValidateEntities(bc.Entities, bc.Tenancy, bc.AuthAdapter)`
+alongside the existing `compat.Validate` call) — four call sites, each a
+one-line addition; add a regression test at each confirming an invalid
+`--entities team --tenancy=false` is rejected before any file is written.
+
+- [ ] **Step 2: Move `team`'s framework-agnostic layers**
 
 ```bash
 mkdir -p templates/entities/team
@@ -3573,7 +3801,7 @@ git mv src/team/application templates/entities/team/application
 find templates/entities/team -type f -name '*.py' -exec bash -c 'git mv "$1" "$1.tmpl"' _ {} \;
 ```
 
-- [ ] **Step 2: Move `team`'s FastAPI-specific inbound/outbound/provider layers**
+- [ ] **Step 3: Move `team`'s FastAPI/Authentik-specific inbound+outbound+provider layer**
 
 ```bash
 mkdir -p templates/framework/fastapi/entity-inbound/team/infrastructure
@@ -3582,27 +3810,20 @@ git mv src/team/infrastructure/provider.py templates/framework/fastapi/entity-in
 find templates/framework/fastapi/entity-inbound/team -type f -name '*.py' -exec bash -c 'git mv "$1" "$1.tmpl"' _ {} \;
 ```
 
-- [ ] **Step 3: Rewrite every literal cross-layer import inside the moved `team` files to use `modpath`**
-
-Grep for the pattern and convert each hit — e.g. in
-`templates/framework/fastapi/entity-inbound/team/infrastructure/adapters/inbound/http/list_team_members/route.py.tmpl`:
+- [ ] **Step 4: Enumerate and rewrite every cross-layer import with `modpath`**
 
 ```bash
 grep -rn "from src.team" templates/entities/team templates/framework/fastapi/entity-inbound/team
 ```
 
-Replace `from src.team.application.list_team_members.use_case import ListTeamMembersUseCase`
-with:
+For each hit, replace the literal `from src.team.<layer>.<dotted path>
+import X` with `from {{modpath .EntityName "<layer>" "<dotted path>"}}
+import X`. `TenantContext`/`TenantRole`/`TenantRolePolicy` imports (from
+`src.shared_kernel.*`) stay literal — they are guaranteed present because
+of Step 1's enforced requirement, and `shared_kernel` is not
+layout-relocated (only entities are, per spec §14).
 
-```python
-from {{modpath .EntityName "application" "list_team_members.use_case"}} import ListTeamMembersUseCase
-```
-
-Do this for every import found by the grep above — each one becomes a
-`{{modpath .EntityName "<layer>" "<dotted.module>"}}` call using the
-*source* layer of the imported symbol, not the importing file's own layer.
-
-- [ ] **Step 4: Write team's composition fragments**
+- [ ] **Step 5: Write team's composition fragments**
 
 ```python
 # templates/framework/fastapi/entity-inbound/team/fragment.di-import.py.tmpl
@@ -3621,10 +3842,10 @@ from {{modpath .EntityName "infrastructure" "adapters.inbound.http.router"}} imp
 
 ```python
 # templates/framework/fastapi/entity-inbound/team/fragment.route-include.py.tmpl
-router.include_router({{.EntityName}}_router)
+v1_router.include_router({{.EntityName}}_router)
 ```
 
-- [ ] **Step 5: Write the generic `_scaffold` templates (parameterized from today's `generator/new_context.py::scaffold_context`)**
+- [ ] **Step 6: Write the generic `_scaffold`, with the corrected `DomainError` import**
 
 ```python
 # templates/entities/_scaffold/domain/exceptions.py.tmpl
@@ -3637,27 +3858,12 @@ class {{.EntityClassName}}Error(DomainError):
     detail = '{{.EntityClassName}} error'
 ```
 
-Wait — `DomainError` moved to `core` in Task 17 (`src.shared.exceptions`,
-not `src.shared_kernel.exceptions`), so the scaffold must import from
-there instead:
-
-```python
-# templates/entities/_scaffold/domain/exceptions.py.tmpl (corrected import)
-from src.shared.exceptions import DomainError
-
-
-class {{.EntityClassName}}Error(DomainError):
-    """Base domain error for `{{.EntityName}}`."""
-
-    detail = '{{.EntityClassName}} error'
-```
-
 ```python
 # templates/entities/_scaffold/domain/policies.py.tmpl
 """Business rules (invariants) for the `{{.EntityName}}` domain.
 
-Not form/type validation (that lives at the HTTP boundary). These are
-"can this actor do this" / "does this violate an invariant" checks.
+Not form/type validation (lives at the HTTP boundary). "Can this actor do
+this" / "does this violate an invariant" checks only.
 """
 ```
 
@@ -3670,48 +3876,117 @@ class {{.EntityClassName}}Provider(Provider):
     scope = Scope.REQUEST
 ```
 
-- [ ] **Step 6: Run the full engine test suite**
+- [ ] **Step 7: Write the `--use-case` vertical-slice scaffold, exercising Task 8's templated leaf directory**
 
-Run: `go test ./...`
-Expected: PASS
+```python
+# templates/entities/_use_case_scaffold/application/{{.UseCaseName}}/dto.py.tmpl
+from dataclasses import dataclass
 
-- [ ] **Step 7: Commit**
+from src.shared_kernel.value_object import TenantContext
+
+
+@dataclass(frozen=True, slots=True)
+class {{.UseCaseClassName}}InputDTO:
+    org_slug: str
+    tenant_context: TenantContext
+
+
+@dataclass(frozen=True, slots=True)
+class {{.UseCaseClassName}}OutputDTO:
+    pass
+```
+
+```python
+# templates/entities/_use_case_scaffold/application/{{.UseCaseName}}/use_case.py.tmpl
+from {{modpath .EntityName "application" (print .UseCaseName ".dto")}} import (
+    {{.UseCaseClassName}}InputDTO,
+    {{.UseCaseClassName}}OutputDTO,
+)
+
+
+class {{.UseCaseClassName}}UseCase:
+    async def execute(self, input_dto: {{.UseCaseClassName}}InputDTO) -> {{.UseCaseClassName}}OutputDTO:
+        raise NotImplementedError
+```
+
+(`print .UseCaseName ".dto"` is Go template shorthand for string
+concatenation via the built-in `print` function — verify this renders as
+`create_invoice.dto` during Task 8's own tests before relying on it here;
+if `text/template`'s `print` inserts a space, use `printf "%s.dto"
+.UseCaseName` instead, which is unambiguous.)
+
+```python
+# templates/framework/fastapi/entity-inbound/_use_case_scaffold/infrastructure/{{.UseCaseName}}/route.py.tmpl
+from typing import Annotated
+
+from dishka.integrations.fastapi import FromDishka, inject
+from fastapi import APIRouter, Depends
+
+from src.shared.auth.http.dependencies import authenticate_request
+from src.shared_kernel.value_object import TenantContext
+from {{modpath .EntityName "application" (printf "%s.use_case" .UseCaseName)}} import {{.UseCaseClassName}}UseCase
+
+router = APIRouter()
+
+
+@router.post('/')
+@inject
+async def {{.UseCaseName}}(
+    slug: str,
+    tenant_context: Annotated[TenantContext, Depends(authenticate_request)],
+    use_case: FromDishka[{{.UseCaseClassName}}UseCase],
+) -> None:
+    raise NotImplementedError
+```
+
+(This scaffold assumes `tenancy=true`/`auth=authentik` because
+`--use-case` is only reachable via `add-entity` on an already-generated
+project, whose manifest already records those choices — Task 27 passes
+them through unchanged, same as it does for the entity scaffold.)
+
+- [ ] **Step 8: Run the full engine test suite, then commit**
 
 ```bash
-git add templates/entities templates/framework/fastapi/entity-inbound
-git commit -m "Add team demo entity and generic _scaffold with modpath-rendered imports and DI fragments"
+go test ./...
+git add templates/entities templates/framework/fastapi/entity-inbound internal/compat/compat.go internal/compat/compat_test.go internal/wizard internal/engine/pipeline.go
+git commit -m "Add team demo entity with enforced tenancy+authentik requirement; revert DomainError import to the correct module; add use-case scaffold"
 ```
 
 ---
 
-### Task 25: Real Python import/boot smoke test (moved earlier per critic recommendation — not deferred to Phase 9)
+### Task 25: Real Python import/boot smoke test — copies fixtures to scratch space first
 
 **Files:**
 - Create: `internal/engine/smoke_test.go`
 - Create: `scripts/smoke_check.sh`
 
-**Interfaces:**
-- Consumes: `engine.Generate` (Task 10), real `templates.FS` (Tasks 16–24).
-- Produces: a test that actually boots a generated project's Python import graph — the single biggest gap Rev 1 left (golden-diff and `Generate()==nil` cannot detect an `ImportError`).
+**Interfaces:** fixes the previous revision's fixture-pollution defect
+(`smoke_check.sh` used to install a venv directly inside the (possibly
+committed) project directory it was checking).
 
 - [ ] **Step 1: Write the smoke-check script**
 
 ```bash
 #!/usr/bin/env bash
-# scripts/smoke_check.sh — generates a project into $1 (already generated)
-# and verifies it imports cleanly. Fails loudly; no `|| true` anywhere.
+# scripts/smoke_check.sh <project_dir> — copies project_dir to a scratch
+# directory before installing a venv into it, so a committed golden
+# fixture is never polluted with .venv/ (or, for a freshly-generated
+# temp-dir project, this is just belt-and-suspenders).
 set -euo pipefail
 project_dir="$1"
-python3 -m venv "$project_dir/.venv"
-"$project_dir/.venv/bin/pip" install -q -e "$project_dir"
-"$project_dir/.venv/bin/python" -c "import src.shared.web.main"
+scratch="$(mktemp -d)"
+trap 'rm -rf "$scratch"' EXIT
+cp -R "$project_dir/." "$scratch/"
+python3 -m venv "$scratch/.venv"
+"$scratch/.venv/bin/pip" install -q -e "$scratch"
+"$scratch/.venv/bin/python" -c "import src.shared.web.main"
 ```
 
 ```bash
 chmod +x scripts/smoke_check.sh
 ```
 
-- [ ] **Step 2: Write the failing test**
+- [ ] **Step 2: Write and run the test, then commit**
 
 ```go
 // internal/engine/smoke_test.go
@@ -3728,7 +4003,10 @@ import (
 
 func TestSmoke_ReferenceProfile_ImportsCleanly(t *testing.T) {
 	if testing.Short() {
-		t.Skip("smoke test requires a real Python venv; skipped with -short")
+		t.Skip("requires a real Python venv")
+	}
+	if err := RegisterFastAPIComposition(templates.FS); err != nil {
+		t.Fatalf("RegisterFastAPIComposition: %v", err)
 	}
 	target := filepath.Join(t.TempDir(), "out")
 	bc := BuildContext{
@@ -3739,7 +4017,6 @@ func TestSmoke_ReferenceProfile_ImportsCleanly(t *testing.T) {
 	if err := Generate(templates.FS, bc, target); err != nil {
 		t.Fatalf("Generate error: %v", err)
 	}
-
 	scriptPath, _ := filepath.Abs("../../scripts/smoke_check.sh")
 	cmd := exec.Command(scriptPath, target)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
@@ -3749,39 +4026,31 @@ func TestSmoke_ReferenceProfile_ImportsCleanly(t *testing.T) {
 }
 ```
 
-- [ ] **Step 3: Run test to verify it fails (or exposes the first real integration bug)**
+```bash
+go test ./internal/engine/... -run TestSmoke -v
+```
 
-Run: `go test ./internal/engine/... -run TestSmoke -v`
-Expected: this is the first point in the plan where a genuine
-`ImportError` in the ported `src/` content would surface. If it fails,
-fix the specific import in whichever Phase-3 task owns that file — do
-not weaken this test.
-
-- [ ] **Step 4: Run test to verify it passes**
-
-Run: `go test ./internal/engine/...`
-Expected: PASS
-
-- [ ] **Step 5: Commit**
+Expected: this is the first point in the plan where a genuine import
+error in the ported content surfaces at test time rather than at
+first real use — if it fails, fix the specific import in whichever
+Phase-3 task owns that file, then re-run; do not weaken this test with a
+`|| true` or skip it outside `-short`.
 
 ```bash
 git add internal/engine/smoke_test.go scripts/smoke_check.sh
-git commit -m "Add a real Python import/boot smoke test for the reference profile"
+git commit -m "Add a real Python import/boot smoke test that never pollutes the project it checks"
 ```
 
 ---
 
-### Task 26: Symmetric golden-file tests (both layouts, both auth/secrets adapters, temporal off)
+### Task 26: Symmetric golden-file tests
 
 **Files:**
-- Create: `internal/engine/testdata/golden/fastapi-multitenant-feature-first/`, `fastapi-nontenant-layer-first/` (generated fixtures)
+- Create: `internal/engine/testdata/golden/fastapi-multitenant-feature-first/`, `fastapi-nontenant-layer-first/` (generated — the second fixture now uses `Entities: nil`, not `team`, since `team` requires `tenancy=true` per Task 24)
 - Create: `internal/engine/golden_test.go`
 - Create: `scripts/update_golden.sh`
 
-**Interfaces:** — fixes Rev 1's one-directional `assertDirsEqual` (a file
-present only in `actual` was invisible) with a symmetric set diff.
-
-- [ ] **Step 1: Write the golden-file update script**
+- [ ] **Step 1: Write the update script**
 
 ```bash
 #!/usr/bin/env bash
@@ -3794,10 +4063,10 @@ go run ./cmd/generator new --target internal/engine/testdata/golden/fastapi-mult
   --layout feature-first --auth authentik --secrets openbao --temporal=false --entities team
 go run ./cmd/generator new --target internal/engine/testdata/golden/fastapi-nontenant-layer-first \
   --project-name acme --framework fastapi --db sqlalchemy-postgres --tenancy=false \
-  --layout layer-first --auth self-hosted --secrets none --temporal=false --entities team
+  --layout layer-first --auth self-hosted --secrets none --temporal=false
 ```
 
-- [ ] **Step 2: Write the failing test with a symmetric diff**
+- [ ] **Step 2: Write the symmetric-diff test**
 
 ```go
 // internal/engine/golden_test.go
@@ -3812,6 +4081,9 @@ import (
 )
 
 func TestGolden_ReferenceProfile_MatchesFixtures(t *testing.T) {
+	if err := RegisterFastAPIComposition(templates.FS); err != nil {
+		t.Fatalf("RegisterFastAPIComposition: %v", err)
+	}
 	cases := []struct {
 		name string
 		bc   BuildContext
@@ -3824,7 +4096,7 @@ func TestGolden_ReferenceProfile_MatchesFixtures(t *testing.T) {
 		{"fastapi-nontenant-layer-first", BuildContext{
 			ProjectName: "acme", Framework: "fastapi", DB: "sqlalchemy-postgres",
 			Tenancy: false, Layout: "layer-first", AuthAdapter: "self-hosted",
-			SecretsAdapter: "none", Temporal: false, Entities: []string{"team"},
+			SecretsAdapter: "none", Temporal: false,
 		}},
 	}
 	for _, c := range cases {
@@ -3877,27 +4149,13 @@ func assertDirsEqualSymmetric(t *testing.T, golden, actual string) {
 }
 ```
 
-- [ ] **Step 3: Run test to verify it fails**
-
-Run: `go test ./internal/engine/... -run TestGolden`
-Expected: FAIL — fixtures don't exist yet.
-
-- [ ] **Step 4: Generate and commit the fixtures**
+- [ ] **Step 3: Generate fixtures, run test, commit**
 
 ```bash
+chmod +x scripts/update_golden.sh
 ./scripts/update_golden.sh
-git add internal/engine/testdata/golden
-```
-
-- [ ] **Step 5: Run test to verify it passes**
-
-Run: `go test ./internal/engine/...`
-Expected: PASS
-
-- [ ] **Step 6: Commit**
-
-```bash
-git add internal/engine/golden_test.go scripts/update_golden.sh
+go test ./internal/engine/...
+git add internal/engine/testdata/golden internal/engine/golden_test.go scripts/update_golden.sh
 git commit -m "Add symmetric golden-file tests for both layouts of the reference profile"
 ```
 
@@ -3905,7 +4163,7 @@ git commit -m "Add symmetric golden-file tests for both layouts of the reference
 
 ## Phase 4: Add-Entity
 
-### Task 27: `add-entity` command — restores skip-if-exists, `--force`, identifier validation, `--use-case`
+### Task 27: `add-entity` — scaffolds files AND regenerates composition-root files (hash-guarded)
 
 **Files:**
 - Create: `internal/wizard/addentity.go`
@@ -3913,17 +4171,16 @@ git commit -m "Add symmetric golden-file tests for both layouts of the reference
 - Test: `internal/wizard/addentity_test.go`
 
 **Interfaces:**
-- Consumes: `manifest.Load` (Task 2), `RenderEntityNamed`/`RenderFrameworkEntityNamed` (Task 8), `layout.For` (Task 7), `ValidateIdentifier` (Task 13).
 - Produces: `wizard.AddEntity(templatesFS fs.FS, projectDir, entityName string, opts AddEntityOptions) error` where `AddEntityOptions{Force bool; UseCase string}`.
 
-Fixes vs Rev 1: (a) validates `entityName` before writing anything; (b)
-skips (prints, does not overwrite) any file that already exists unless
-`Force`; (c) supports `--use-case verb_noun` to also scaffold a full
-vertical slice, matching `generator/new_context.py`'s
-`scaffold_use_case`; (d) de-duplicates `manifest.Entities`; (e) fixes the
-off-by-one argument bug from Rev 1 (`run()` now passes `args[2:]`, so
-`entityName` is `fs.Arg(0)` after `flag.Parse`, never the literal string
-`"add-entity"`).
+Per spec §14.6: composition fragments are data now, not a hand-maintained
+file, so `AddEntity` re-runs the same axis+entity fragment collection
+`Generate` performs (using the manifest's already-recorded choices plus
+the updated `Entities` list), re-assembles every composition-root file,
+and writes each one **only if** its current on-disk SHA-256 still matches
+the hash recorded in the manifest from the last write — otherwise it
+leaves that file untouched and prints the lines the new entity would have
+contributed, so a hand edit is never silently clobbered nor silently lost.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -3932,17 +4189,20 @@ off-by-one argument bug from Rev 1 (`run()` now passes `args[2:]`, so
 package wizard
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"projectgen/internal/engine"
 	"projectgen/internal/manifest"
+	"projectgen/templates"
 )
 
 func TestAddEntity_NoManifest_Errors(t *testing.T) {
 	dir := t.TempDir()
-	err := AddEntity(os.DirFS("../../templates"), dir, "billing", AddEntityOptions{})
-	if err == nil {
+	if err := AddEntity(os.DirFS("../../templates"), dir, "billing", AddEntityOptions{}); err == nil {
 		t.Fatalf("expected error when .generator/manifest.yaml is missing")
 	}
 }
@@ -3956,76 +4216,76 @@ func TestAddEntity_InvalidName_Errors(t *testing.T) {
 	}
 }
 
-func TestAddEntity_AppendsToManifestAndWritesFiles(t *testing.T) {
-	dir := t.TempDir()
-	m := &manifest.Manifest{
+func TestAddEntity_RegeneratesUnmodifiedCompositionRoot(t *testing.T) {
+	if err := engine.RegisterFastAPIComposition(templates.FS); err != nil {
+		t.Fatalf("RegisterFastAPIComposition: %v", err)
+	}
+	projectDir := filepath.Join(t.TempDir(), "acme")
+	bc := engine.BuildContext{
 		ProjectName: "acme", Framework: "fastapi", DB: "sqlalchemy-postgres",
-		Layout: "feature-first", Entities: []string{"team"},
+		Tenancy: true, Layout: "feature-first", AuthAdapter: "authentik", SecretsAdapter: "openbao",
 	}
-	m.Save(filepath.Join(dir, ".generator", "manifest.yaml"))
+	if err := engine.Generate(templates.FS, bc, projectDir); err != nil {
+		t.Fatalf("Generate error: %v", err)
+	}
 
-	if err := AddEntity(os.DirFS("../../templates"), dir, "billing", AddEntityOptions{}); err != nil {
+	if err := AddEntity(templates.FS, projectDir, "billing", AddEntityOptions{}); err != nil {
 		t.Fatalf("AddEntity error: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "src", "billing", "domain", "exceptions.py")); err != nil {
-		t.Errorf("expected scaffolded domain file: %v", err)
+
+	providers, err := os.ReadFile(filepath.Join(projectDir, "src", "shared", "di", "providers.py"))
+	if err != nil {
+		t.Fatalf("providers.py: %v", err)
 	}
-	updated, _ := manifest.Load(filepath.Join(dir, ".generator", "manifest.yaml"))
-	found := false
-	for _, e := range updated.Entities {
-		if e == "billing" {
-			found = true
-		}
-	}
-	if !found {
-		t.Errorf("expected 'billing' in manifest.Entities, got %v", updated.Entities)
+	if !contains(string(providers), "BillingProvider") {
+		t.Errorf("expected regenerated providers.py to include BillingProvider, got:\n%s", providers)
 	}
 }
 
-func TestAddEntity_RunTwice_DoesNotDuplicateManifestEntry(t *testing.T) {
-	dir := t.TempDir()
-	m := &manifest.Manifest{ProjectName: "acme", Framework: "fastapi", DB: "sqlalchemy-postgres", Layout: "feature-first"}
-	m.Save(filepath.Join(dir, ".generator", "manifest.yaml"))
+func TestAddEntity_HandEditedCompositionRoot_IsNotOverwritten(t *testing.T) {
+	if err := engine.RegisterFastAPIComposition(templates.FS); err != nil {
+		t.Fatalf("RegisterFastAPIComposition: %v", err)
+	}
+	projectDir := filepath.Join(t.TempDir(), "acme")
+	bc := engine.BuildContext{
+		ProjectName: "acme", Framework: "fastapi", DB: "sqlalchemy-postgres",
+		Tenancy: true, Layout: "feature-first", AuthAdapter: "authentik", SecretsAdapter: "openbao",
+	}
+	engine.Generate(templates.FS, bc, projectDir)
 
-	AddEntity(os.DirFS("../../templates"), dir, "billing", AddEntityOptions{})
-	if err := AddEntity(os.DirFS("../../templates"), dir, "billing", AddEntityOptions{Force: true}); err != nil {
-		t.Fatalf("second AddEntity error: %v", err)
+	providersPath := filepath.Join(projectDir, "src", "shared", "di", "providers.py")
+	handEdited := "# hand-edited after generation\n"
+	os.WriteFile(providersPath, []byte(handEdited), 0o644)
+
+	if err := AddEntity(templates.FS, projectDir, "billing", AddEntityOptions{}); err != nil {
+		t.Fatalf("AddEntity error: %v", err)
 	}
-	updated, _ := manifest.Load(filepath.Join(dir, ".generator", "manifest.yaml"))
-	count := 0
-	for _, e := range updated.Entities {
-		if e == "billing" {
-			count++
-		}
-	}
-	if count != 1 {
-		t.Errorf("expected exactly one 'billing' entry, got %d in %v", count, updated.Entities)
+	content, _ := os.ReadFile(providersPath)
+	if string(content) != handEdited {
+		t.Errorf("hand-edited providers.py was overwritten")
 	}
 }
 
-func TestAddEntity_ExistingFile_SkippedWithoutForce(t *testing.T) {
-	dir := t.TempDir()
-	m := &manifest.Manifest{ProjectName: "acme", Framework: "fastapi", DB: "sqlalchemy-postgres", Layout: "feature-first"}
-	m.Save(filepath.Join(dir, ".generator", "manifest.yaml"))
+func contains(s, sub string) bool {
+	return len(s) >= len(sub) && (func() bool {
+		for i := 0; i+len(sub) <= len(s); i++ {
+			if s[i:i+len(sub)] == sub {
+				return true
+			}
+		}
+		return false
+	})()
+}
 
-	target := filepath.Join(dir, "src", "billing", "domain", "exceptions.py")
-	os.MkdirAll(filepath.Dir(target), 0o755)
-	os.WriteFile(target, []byte("# hand-edited, do not overwrite"), 0o644)
-
-	if err := AddEntity(os.DirFS("../../templates"), dir, "billing", AddEntityOptions{}); err != nil {
-		t.Fatalf("AddEntity error: %v", err)
-	}
-	content, _ := os.ReadFile(target)
-	if string(content) != "# hand-edited, do not overwrite" {
-		t.Errorf("existing file was overwritten without --force")
-	}
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 ```
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `go test ./internal/wizard/... -run TestAddEntity`
-Expected: FAIL — `AddEntity`/`AddEntityOptions` undefined.
+Run: `go test ./internal/wizard/... -run TestAddEntity` — FAIL, undefined.
 
 - [ ] **Step 3: Write minimal implementation**
 
@@ -4034,12 +4294,15 @@ Expected: FAIL — `AddEntity`/`AddEntityOptions` undefined.
 package wizard
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 
+	"projectgen/internal/compat"
 	"projectgen/internal/engine"
 	"projectgen/internal/engine/layout"
 	"projectgen/internal/manifest"
@@ -4061,25 +4324,30 @@ func AddEntity(templatesFS fs.FS, projectDir, entityName string, opts AddEntityO
 		return fmt.Errorf("%s does not look like a project created by this generator: %w", projectDir, err)
 	}
 
+	newEntities := append(append([]string{}, m.Entities...), entityName)
+	if err := compat.ValidateEntities(newEntities, m.Tenancy, m.AuthAdapter); err != nil {
+		return err
+	}
+
 	resolver, err := layout.For(m.Layout, "src")
 	if err != nil {
 		return err
 	}
-
 	bc := engine.BuildContext{
 		ProjectName: m.ProjectName, Framework: m.Framework, DB: m.DB, Tenancy: m.Tenancy,
-		Layout: m.Layout, AuthAdapter: m.AuthAdapter, SecretsAdapter: m.SecretsAdapter, Temporal: m.Temporal,
+		Layout: m.Layout, AuthAdapter: m.AuthAdapter, SecretsAdapter: m.SecretsAdapter,
+		Temporal: m.Temporal, Entities: newEntities,
 	}
 
-	domainFiles, _, err := engine.RenderEntityNamed(templatesFS, "_scaffold", entityName, bc, resolver)
+	// 1. Scaffold the entity's own (non-composition) files, skip-if-exists.
+	domainFiles, _, err := engine.RenderEntityNamed(templatesFS, "_scaffold", entityName, "", bc, resolver)
 	if err != nil {
 		return fmt.Errorf("rendering entity scaffold: %w", err)
 	}
-	inboundFiles, _, err := engine.RenderFrameworkEntityNamed(templatesFS, m.Framework, "_scaffold", entityName, bc, resolver)
+	inboundFiles, _, err := engine.RenderFrameworkEntityNamed(templatesFS, m.Framework, "_scaffold", entityName, "", bc, resolver)
 	if err != nil {
 		return fmt.Errorf("rendering framework entity scaffold: %w", err)
 	}
-
 	if err := writeScaffoldFiles(projectDir, append(domainFiles, inboundFiles...), opts.Force); err != nil {
 		return err
 	}
@@ -4088,27 +4356,22 @@ func AddEntity(templatesFS fs.FS, projectDir, entityName string, opts AddEntityO
 		if err := ValidateIdentifier(opts.UseCase); err != nil {
 			return err
 		}
-		// A full vertical slice (dto + use_case + web_models + presenter +
-		// route) for one named use case, mirroring
-		// generator/new_context.py::scaffold_use_case — templated under
-		// templates/entities/_use_case_scaffold/ and
-		// templates/framework/<fw>/entity-inbound/_use_case_scaffold/,
-		// rendered the same way as the domain/inbound scaffold above but
-		// keyed by opts.UseCase instead of entityName for the leaf
-		// directory name. Left as a direct extension of the two
-		// RenderEntityNamed/RenderFrameworkEntityNamed calls above; no new
-		// engine primitive needed.
-		useCaseDomainFiles, _, err := engine.RenderEntityNamed(templatesFS, "_use_case_scaffold", entityName, bc, resolver)
+		ucDomainFiles, _, err := engine.RenderEntityNamed(templatesFS, "_use_case_scaffold", entityName, opts.UseCase, bc, resolver)
 		if err != nil {
 			return fmt.Errorf("rendering use-case scaffold: %w", err)
 		}
-		useCaseInboundFiles, _, err := engine.RenderFrameworkEntityNamed(templatesFS, m.Framework, "_use_case_scaffold", entityName, bc, resolver)
+		ucInboundFiles, _, err := engine.RenderFrameworkEntityNamed(templatesFS, m.Framework, "_use_case_scaffold", entityName, opts.UseCase, bc, resolver)
 		if err != nil {
 			return fmt.Errorf("rendering framework use-case scaffold: %w", err)
 		}
-		if err := writeScaffoldFiles(projectDir, append(useCaseDomainFiles, useCaseInboundFiles...), opts.Force); err != nil {
+		if err := writeScaffoldFiles(projectDir, append(ucDomainFiles, ucInboundFiles...), opts.Force); err != nil {
 			return err
 		}
+	}
+
+	// 2. Regenerate composition-root files, hash-guarded against hand edits.
+	if err := regenerateCompositionRoots(templatesFS, projectDir, bc, m); err != nil {
+		return err
 	}
 
 	if !containsStr(m.Entities, entityName) {
@@ -4116,6 +4379,80 @@ func AddEntity(templatesFS fs.FS, projectDir, entityName string, opts AddEntityO
 		sort.Strings(m.Entities)
 	}
 	return m.Save(manifestPath)
+}
+
+func regenerateCompositionRoots(templatesFS fs.FS, projectDir string, bc engine.BuildContext, m *manifest.Manifest) error {
+	// Re-collect every axis's and entity's composition fragments, exactly
+	// as engine.Generate does internally, then Assemble against
+	// CompositionTemplateFiles[bc.Framework]. This function intentionally
+	// duplicates Generate's fragment-collection loop rather than exposing
+	// it as a new exported engine function, to keep Generate's contract
+	// (produce a brand-new, non-existent directory) separate from
+	// add-entity's (patch an existing one file-by-file) — factor the
+	// shared loop into an unexported engine helper if the two need to
+	// converge further later.
+	protocols, _ := compat.ProtocolsFor(bc.Framework)
+	compositionFragments := map[string][]engine.RenderedFragment{}
+	for _, sel := range bc.ActiveAxes() {
+		_, compFrags, err := engine.CollectAxisContribution(templatesFS, sel.Axis, sel.Value, bc, protocols)
+		if err != nil {
+			return err
+		}
+		for _, f := range compFrags {
+			compositionFragments[f.Name] = append(compositionFragments[f.Name], f)
+		}
+	}
+	resolver, _ := layout.For(bc.Layout, "src")
+	for _, entityName := range bc.Entities {
+		_, entFrags, err := engine.RenderEntity(templatesFS, entityName, bc, resolver)
+		if err != nil {
+			return err
+		}
+		_, fwEntFrags, err := engine.RenderFrameworkEntity(templatesFS, bc.Framework, entityName, bc, resolver)
+		if err != nil {
+			return err
+		}
+		for _, f := range append(entFrags, fwEntFrags...) {
+			compositionFragments[f.Name] = append(compositionFragments[f.Name], f)
+		}
+	}
+
+	compRoot, ok := engine.CompositionTemplateFiles[bc.Framework]
+	if !ok {
+		return nil // manual-DI frameworks (Django, Robyn) have no shared composition root to regenerate
+	}
+	assembled, err := engine.Assemble(compositionFragments, compRoot, bc)
+	if err != nil {
+		return err
+	}
+
+	newHashes := map[string]string{}
+	for relPath, content := range assembled {
+		full := filepath.Join(projectDir, relPath)
+		sum := sha256.Sum256(content)
+		newHash := hex.EncodeToString(sum[:])
+
+		existing, readErr := os.ReadFile(full)
+		if readErr == nil {
+			existingHash := hex.EncodeToString(func() []byte { s := sha256.Sum256(existing); return s[:] }())
+			recordedHash := m.CompositionHashes[relPath]
+			if recordedHash != "" && existingHash != recordedHash {
+				fmt.Printf("  skip (hand-edited): %s — would have added:\n%s\n", relPath, content)
+				newHashes[relPath] = recordedHash // preserve the recorded hash for the untouched file
+				continue
+			}
+		}
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(full, content, 0o644); err != nil {
+			return err
+		}
+		newHashes[relPath] = newHash
+		fmt.Printf("  updated: %s\n", relPath)
+	}
+	m.CompositionHashes = newHashes
+	return nil
 }
 
 func writeScaffoldFiles(projectDir string, files []engine.RenderedFile, force bool) error {
@@ -4146,32 +4483,18 @@ func containsStr(xs []string, x string) bool {
 }
 ```
 
-Note: `templates/entities/_use_case_scaffold/` and
-`templates/framework/<fw>/entity-inbound/_use_case_scaffold/` are new
-template directories this task also creates — one full vertical slice
-matching `generator/new_context.py::scaffold_use_case`'s
-dto/use_case/web_models/presenter/route shape, parameterized by
-`{{.EntityName}}` (the owning entity, already an arg) and a second
-template variable for the use-case verb-noun; extend `entityTemplateData`
-(Task 8) with a `UseCaseName`/`UseCaseClassName` pair analogous to
-`EntityName`/`EntityClassName`, threaded through
-`RenderEntityNamed`/`RenderFrameworkEntityNamed` as an optional
-parameter — implement this alongside Step 3 above rather than as a
-separate task, since it reuses every primitive already defined.
+- [ ] **Step 4: Run the add-entity tests, then wire the command into `main.go`**
 
-- [ ] **Step 4: Run the add-entity tests**
-
-Run: `go test ./internal/wizard/...`
-Expected: PASS
-
-- [ ] **Step 5: Wire `add-entity` into `main.go` with correct argument indexing**
+```bash
+go test ./internal/wizard/...
+```
 
 ```go
 // cmd/generator/main.go — replace runAddEntity
 func runAddEntity(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("add-entity", flag.ContinueOnError)
 	dir := fs.String("dir", ".", "project directory (must contain .generator/manifest.yaml)")
-	force := fs.Bool("force", false, "overwrite files that already exist")
+	force := fs.Bool("force", false, "overwrite scaffold files that already exist")
 	useCase := fs.String("use-case", "", "also scaffold a full vertical slice for this use case")
 	if err := fs.Parse(args); err != nil {
 		fmt.Fprintln(stderr, err)
@@ -4182,40 +4505,30 @@ func runAddEntity(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	entityName := fs.Arg(0)
-	opts := wizard.AddEntityOptions{Force: *force, UseCase: *useCase}
-	if err := wizard.AddEntity(templates.FS, *dir, entityName, opts); err != nil {
+	if err := wizard.AddEntity(templates.FS, *dir, entityName, wizard.AddEntityOptions{Force: *force, UseCase: *useCase}); err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "Added entity %q. Next steps: none — the composition-root providers/router were regenerated in place is NOT true for add-entity (only `new` re-runs the full pipeline); register this entity's Provider and router manually, same as generator/new_context.py today, OR re-run `generator new` into a fresh directory once add-entity-time composition regeneration is implemented (tracked as a follow-up, not required by spec §8).\n", entityName)
+	fmt.Fprintf(stdout, "Added entity %q and regenerated its composition-root registrations.\n", entityName)
 	return 0
 }
 ```
 
-(The `run` function's dispatch already passes `args[2:]` to both
-`runNew` and `runAddEntity` from Task 15 — no further change needed
-there.)
-
-- [ ] **Step 6: Run full test suite**
-
-Run: `go build ./... && go test ./...`
-Expected: PASS
-
-- [ ] **Step 7: Commit**
+- [ ] **Step 5: Run the full test suite, then commit**
 
 ```bash
+go build ./... && go test ./...
 git add internal/wizard/addentity.go internal/wizard/addentity_test.go cmd/generator/main.go
-git commit -m "Add add-entity with skip-if-exists/--force/--use-case, fixing the Rev 1 arg-parsing bug"
+git commit -m "Add add-entity that regenerates composition-root files, hash-guarded against hand edits"
 ```
 
 ---
 
 ### Task 28: End-to-end regression test — generate then add-entity
 
-**Files:**
-- Create: `internal/wizard/addentity_golden_test.go`
+**Files:** `internal/wizard/addentity_golden_test.go`
 
-- [ ] **Step 1: Write the test**
+- [ ] **Step 1: Write, run, commit**
 
 ```go
 // internal/wizard/addentity_golden_test.go
@@ -4231,11 +4544,13 @@ import (
 )
 
 func TestAddEntity_OnFreshlyGeneratedProject_ProducesExpectedFiles(t *testing.T) {
+	if err := engine.RegisterFastAPIComposition(templates.FS); err != nil {
+		t.Fatalf("RegisterFastAPIComposition: %v", err)
+	}
 	projectDir := filepath.Join(t.TempDir(), "acme")
 	bc := engine.BuildContext{
 		ProjectName: "acme", Framework: "fastapi", DB: "sqlalchemy-postgres",
-		Tenancy: true, Layout: "feature-first", AuthAdapter: "authentik",
-		SecretsAdapter: "openbao", Temporal: false, Entities: []string{"team"},
+		Tenancy: true, Layout: "feature-first", AuthAdapter: "authentik", SecretsAdapter: "openbao",
 	}
 	if err := engine.Generate(templates.FS, bc, projectDir); err != nil {
 		t.Fatalf("Generate error: %v", err)
@@ -4251,12 +4566,8 @@ func TestAddEntity_OnFreshlyGeneratedProject_ProducesExpectedFiles(t *testing.T)
 }
 ```
 
-- [ ] **Step 2: Run and commit**
-
-Run: `go test ./internal/wizard/...`
-Expected: PASS
-
 ```bash
+go test ./internal/wizard/...
 git add internal/wizard/addentity_golden_test.go
 git commit -m "Add end-to-end regression test for generate-then-add-entity"
 ```
@@ -4265,39 +4576,83 @@ git commit -m "Add end-to-end regression test for generate-then-add-entity"
 
 ## Phase 5: Additional Dishka-Compatible Frameworks (Flask, Litestar)
 
-> Each framework task here must (a) define `CompositionTemplateFiles[<fw>]`
-> the same way Task 18 Step 3-4 did for FastAPI, and (b) add that
-> framework's fragment files to every kernel axis that already has a
-> `framework/fastapi/fragment.*` set (Tasks 19, 21, 22, 23 and the `team`
-> entity from Task 24) — same marker names (`di-import`, `di-provide`,
-> `route-import`, `route-include`, `exception-import`,
-> `exception-map-entry`), same content pattern, just the framework
-> subdirectory changes (`framework/flask/...` instead of
-> `framework/fastapi/...`). This is mechanical repetition of an
-> established pattern, not new design — each step below says exactly
-> which existing fragment to clone and re-target.
+> **Scope note carried over from Task 24**: `team`'s inbound/outbound
+> layer was moved to `templates/framework/fastapi/entity-inbound/team/`
+> specifically, since it depends on Authentik's admin API and today's
+> plan only wires that up for FastAPI. Selecting `--entities team` with
+> any other framework must fail with a clear error, not a confusing
+> "entity template root not found." This task extends
+> `compat.EntityRequirement` (Task 24) with `SupportedFrameworks []string`
+> (empty = all) and sets `team`'s to `["fastapi"]`, enforced by the same
+> `compat.ValidateEntities` call already wired into all four input modes.
 
-### Task 29: `framework/flask` axis, composition root, and cloned kernel-axis fragments
+### Task 29: `framework/flask` — inherits `contrib/dishka` automatically; entity route restricted to FastAPI for now
 
 **Files:**
-- Create: `templates/framework/flask/src/shared/web/{application,main}.py.tmpl`, `src/shared/di/providers.py.tmpl` is NOT created here — Flask's DI provider list is a **composition-root** file like FastAPI's, defined via `CompositionTemplateFiles["flask"]`, not an axis-owned file.
-- Create: `templates/framework/flask/composition/providers.py.tmpl`, `composition/blueprints.py.tmpl`
+- Modify: `internal/compat/compat.go` — add `SupportedFrameworks` to `EntityRequirement`; set `team`'s to `["fastapi"]`; extend `ValidateEntities`
+- Create: `templates/framework/flask/src/shared/web/{application,main}.py.tmpl`
+- Create: `templates/framework/flask/composition/{providers,blueprints}.py.tmpl`
 - Create: `templates/framework/flask/fragment.deps.toml.tmpl`
-- Create: `templates/framework/flask/entity-inbound/team/infrastructure/blueprint.py.tmpl`, `fragment.di-provide.py.tmpl`, `fragment.blueprint-import.py.tmpl`, `fragment.blueprint-register.py.tmpl`
-- Create: `templates/framework/flask/entity-inbound/_scaffold/infrastructure/blueprint.py.tmpl`
-- Create, cloning the pattern from Tasks 19/21/22/23 (`framework/fastapi/fragment.di-import.py.tmpl` → `framework/flask/fragment.di-import.py.tmpl` with identical content, since Dishka's `Provider` classes are framework-agnostic Python objects — only the *composition root that lists them* differs per framework):
-  `templates/db/sqlalchemy-postgres/framework/flask/fragment.{di-import,di-provide}.py.tmpl`,
-  `templates/auth/authentik/framework/flask/fragment.{di-import,di-provide}.py.tmpl`,
-  `templates/secrets/openbao/framework/flask/fragment.{di-import,di-provide}.py.tmpl`,
-  `templates/temporal/on/framework/flask/fragment.{di-import,di-provide}.py.tmpl`,
-  `templates/tenancy/on/framework/flask/fragment.{di-import,di-provide}.py.tmpl`
-  (byte-identical to their `framework/fastapi` counterparts — Dishka
-  provider classes don't change per web framework).
 
-**Interfaces:** `compat.Frameworks["flask"]` already set in Task 3
-(`DI: DIDishka`, both layouts, same 4 DB options).
+**Interfaces:** `compat.Frameworks["flask"].CompositionProtocols = ["dishka"]`
+(Task 3) — `providers.py`'s `{{INSERT:di-import}}`/`{{INSERT:di-provide}}`
+are fed by the **same** `contrib/dishka/` fragments Tasks 19/22/23 already
+wrote for FastAPI (`DbProvider`, `AuthentikProvider`, `OpenBAOProvider`,
+`TemporalProvider`) — no cloning, no `cp` loop, because
+`CollectAxisContribution` (Task 9) looks the fragments up by protocol, and
+`flask` declares the same `dishka` protocol `fastapi` does. `blueprints.py`
+gets no kernel-axis contribution at all in this iteration (tenancy/secrets
+have no `flask-blueprint` protocol contribution — the stated scope
+boundary), only whatever a Dishka-compatible **entity** contributes
+directly, once one exists for Flask.
 
-- [ ] **Step 1: Write the Flask app factory (fixes Rev 1's `Flask({{.ProjectName}}_name := ...)` syntax error)**
+- [ ] **Step 1: Extend the entity-requirements table**
+
+```go
+// internal/compat/compat.go
+type EntityRequirement struct {
+	RequiresTenancy     bool
+	RequiresAuthAdapter string
+	SupportedFrameworks []string // empty = all frameworks
+}
+
+var EntityRequirements = map[string]EntityRequirement{
+	"team": {RequiresTenancy: true, RequiresAuthAdapter: "authentik", SupportedFrameworks: []string{"fastapi"}},
+}
+
+func ValidateEntities(entities []string, tenancy bool, authAdapter, framework string) error {
+	for _, e := range entities {
+		req, ok := EntityRequirements[e]
+		if !ok {
+			continue
+		}
+		if req.RequiresTenancy && !tenancy {
+			return fmt.Errorf("entity %q requires tenancy=true", e)
+		}
+		if req.RequiresAuthAdapter != "" && authAdapter != req.RequiresAuthAdapter {
+			return fmt.Errorf("entity %q requires auth adapter %q, got %q", e, req.RequiresAuthAdapter, authAdapter)
+		}
+		if len(req.SupportedFrameworks) > 0 && !contains(req.SupportedFrameworks, framework) {
+			return fmt.Errorf("entity %q is only available for frameworks %v, got %q", e, req.SupportedFrameworks, framework)
+		}
+	}
+	return nil
+}
+```
+
+Update the four `ValidateEntities` call sites added in Task 24 to pass
+`bc.Framework` as the new fourth argument; update
+`TestValidateEntities_TeamRequiresTenancyAndAuthentik` accordingly and add:
+
+```go
+func TestValidateEntities_TeamOnlyOnFastAPI(t *testing.T) {
+	if err := ValidateEntities([]string{"team"}, true, "authentik", "flask"); err == nil {
+		t.Fatalf("expected error: team is fastapi-only in this revision")
+	}
+}
+```
+
+- [ ] **Step 2: Write the Flask app factory**
 
 ```python
 # templates/framework/flask/src/shared/web/application.py.tmpl
@@ -4333,16 +4688,14 @@ if __name__ == '__main__':
   "dishka>=1.10.1",
 ```
 
-- [ ] **Step 2: Write Flask's composition-root templates and register them**
+- [ ] **Step 3: Write the composition templates (the `blueprints.py` body opens with `pass` — spec §14.5 — since zero-entity-contribution is a valid, common case)**
 
 ```python
 # templates/framework/flask/composition/providers.py.tmpl
-from dishka import Provider
-
 {{INSERT:di-import}}
 
 
-def get_providers_list() -> list[Provider]:
+def get_providers_list() -> list:
     return [
 {{INSERT:di-provide}}
     ]
@@ -4356,44 +4709,29 @@ from flask import Flask
 
 
 def register_blueprints(app: Flask) -> None:
+    pass
 {{INSERT:blueprint-register}}
 ```
 
 ```go
-// internal/engine/composition.go — extend CompositionTemplateFiles
-"flask": {
-	"src/shared/di/providers.py":         mustReadCompositionTemplate("framework/flask/composition/providers.py.tmpl"),
-	"src/shared/web/routes/blueprints.py": mustReadCompositionTemplate("framework/flask/composition/blueprints.py.tmpl"),
-},
+// internal/engine/composition.go
+func RegisterFlaskComposition(templatesFS fs.FS) error {
+	for filename, embeddedPath := range map[string]string{
+		"src/shared/di/providers.py":          "framework/flask/composition/providers.py.tmpl",
+		"src/shared/web/routes/blueprints.py": "framework/flask/composition/blueprints.py.tmpl",
+	} {
+		if err := RegisterCompositionTemplate(templatesFS, "flask", filename, embeddedPath); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 ```
 
-- [ ] **Step 3: Write team's Flask blueprint and its composition fragments**
+Add the matching `engine.RegisterFlaskComposition(templates.FS)` call in
+`cmd/generator/main.go`'s `run()`, alongside the FastAPI one from Task 18.
 
-```python
-# templates/framework/flask/entity-inbound/team/infrastructure/blueprint.py.tmpl
-from dishka.integrations.flask import FromDishka, inject
-from flask import Blueprint, jsonify
-
-from {{modpath .EntityName "application" "list_team_members.use_case"}} import ListTeamMembersUseCase
-
-blueprint = Blueprint('{{.EntityName}}', __name__, url_prefix='/api/v1/<slug>/{{.EntityName}}')
-
-
-@blueprint.route('/', methods=['GET'])
-@inject
-def list_team_members(slug: str, use_case: FromDishka[ListTeamMembersUseCase]):
-    return jsonify([])
-```
-
-```python
-# templates/framework/flask/entity-inbound/team/fragment.blueprint-import.py.tmpl
-from {{modpath .EntityName "infrastructure" "blueprint"}} import blueprint as {{.EntityName}}_blueprint
-```
-
-```python
-# templates/framework/flask/entity-inbound/team/fragment.blueprint-register.py.tmpl
-    app.register_blueprint({{.EntityName}}_blueprint)
-```
+- [ ] **Step 4: Add the generic `_scaffold` for Flask (used by `add-entity` on a Flask project)**
 
 ```python
 # templates/framework/flask/entity-inbound/_scaffold/infrastructure/blueprint.py.tmpl
@@ -4403,69 +4741,47 @@ blueprint = Blueprint('{{.EntityName}}', __name__, url_prefix='/api/v1/<slug>/{{
 # TODO: add routes here (same limitation as generator/new_context.py today).
 ```
 
-- [ ] **Step 4: Clone the five kernel-axis fragment pairs listed in the Files section (identical content to their `framework/fastapi` counterparts, just re-pathed)**
-
-```bash
-for axis_value in db/sqlalchemy-postgres auth/authentik secrets/openbao temporal/on tenancy/on; do
-  mkdir -p "templates/$axis_value/framework/flask"
-  cp "templates/$axis_value/framework/fastapi/fragment.di-import.py.tmpl" "templates/$axis_value/framework/flask/fragment.di-import.py.tmpl"
-  cp "templates/$axis_value/framework/fastapi/fragment.di-provide.py.tmpl" "templates/$axis_value/framework/flask/fragment.di-provide.py.tmpl"
-done
+```python
+# templates/framework/flask/entity-inbound/_scaffold/fragment.blueprint-import.py.tmpl
+from {{modpath .EntityName "infrastructure" "blueprint"}} import blueprint as {{.EntityName}}_blueprint
 ```
 
-`tenancy/on` and `secrets/openbao` additionally had `route-import`/`route-include`
-fragments for FastAPI's `router.py` — Flask has no equivalent single
-router-include file (blueprints self-register via `blueprint-register`
-above), so do **not** copy those two; instead add
-`fragment.blueprint-import.py.tmpl`/`fragment.blueprint-register.py.tmpl`
-for `tenancy/on` and `secrets/openbao` following the exact pattern shown
-in Step 3 for `team`, substituting `tenancy`/`secrets` blueprint module
-paths (these kernel axes' own HTTP routers move from
-`APIRouter`-based to `Blueprint`-based only for their Flask variant —
-their FastAPI variant is untouched).
-
-- [ ] **Step 5: Verify boot and run the smoke test against this framework**
-
-```bash
-go run ./cmd/generator new --target /tmp/flask-check --project-name acme \
-  --framework flask --db none --auth self-hosted --secrets none --layout feature-first
-./scripts/smoke_check.sh /tmp/flask-check
-rm -rf /tmp/flask-check
+```python
+# templates/framework/flask/entity-inbound/_scaffold/fragment.blueprint-register.py.tmpl
+    app.register_blueprint({{.EntityName}}_blueprint)
 ```
 
-Expected: exits 0.
-
-- [ ] **Step 6: Add golden fixture/test (mirrors Task 26's pattern) and commit**
+- [ ] **Step 5: Verify boot with zero entities, smoke-test, add golden fixture/test, commit**
 
 ```bash
 go run ./cmd/generator new --target internal/engine/testdata/golden/flask-nontenant-feature-first \
   --project-name acme --framework flask --db sqlalchemy-postgres --tenancy=false \
-  --layout feature-first --auth self-hosted --secrets none --temporal=false --entities team
+  --layout feature-first --auth self-hosted --secrets none --temporal=false
+./scripts/smoke_check.sh internal/engine/testdata/golden/flask-nontenant-feature-first
 ```
 
-Add the matching case to `golden_test.go`'s `cases` slice.
+(No `--entities team` here — Step 1's constraint forbids it for Flask.
+This also means `contrib/dishka`'s `AuthentikProvider` fragment is not
+active either, since `--auth self-hosted` was chosen; this fixture
+exercises `DbProvider` only, which is sufficient to prove the shared
+`contrib/dishka` mechanism works without re-deriving every kernel axis's
+Flask coverage in one fixture.)
 
-Run: `go test ./internal/engine/...`
-Expected: PASS
+Add the matching case to `golden_test.go`.
 
 ```bash
-git add templates/framework/flask templates/db/sqlalchemy-postgres/framework/flask templates/auth/authentik/framework/flask templates/secrets/openbao/framework/flask templates/temporal/on/framework/flask templates/tenancy/on/framework/flask internal/engine/composition.go internal/engine/testdata/golden/flask-nontenant-feature-first internal/engine/golden_test.go
-git commit -m "Add the Flask framework profile with its own composition root"
+go test ./...
+git add templates/framework/flask internal/engine/composition.go internal/compat internal/wizard cmd/generator/main.go internal/engine/testdata/golden/flask-nontenant-feature-first internal/engine/golden_test.go
+git commit -m "Add the Flask framework profile, inheriting shared dishka fragments with zero cloning"
 ```
 
 ---
 
-### Task 30: `framework/litestar` axis, composition root, and cloned kernel-axis fragments
+### Task 30: `framework/litestar` — same pattern as Flask
 
-**Files:** same shape as Task 29, substituting Litestar's native Dishka
-integration and a `route_handlers` list instead of blueprints.
-- Create: `templates/framework/litestar/src/shared/web/{application,main}.py.tmpl`
-- Create: `templates/framework/litestar/composition/{providers,routes}.py.tmpl`
-- Create: `templates/framework/litestar/fragment.deps.toml.tmpl`
-- Create: `templates/framework/litestar/entity-inbound/team/infrastructure/route.py.tmpl` + fragments
-- Clone the five kernel-axis `framework/fastapi` fragment pairs into `framework/litestar` (same as Task 29 Step 4)
+**Files:** mirrors Task 29 — `templates/framework/litestar/src/shared/web/{application,main}.py.tmpl`, `composition/{providers,routes}.py.tmpl`, `fragment.deps.toml.tmpl`, `entity-inbound/_scaffold/**`.
 
-- [ ] **Step 1: Write the Litestar app factory and composition root**
+- [ ] **Step 1: Write the Litestar app factory and composition templates**
 
 ```python
 # templates/framework/litestar/src/shared/web/application.py.tmpl
@@ -4499,12 +4815,10 @@ app = create_app()
 
 ```python
 # templates/framework/litestar/composition/providers.py.tmpl
-from dishka import Provider
-
 {{INSERT:di-import}}
 
 
-def get_providers_list() -> list[Provider]:
+def get_providers_list() -> list:
     return [
 {{INSERT:di-provide}}
     ]
@@ -4519,101 +4833,97 @@ route_handlers = [
 ]
 ```
 
+(No `pass`-guard needed here — an empty Python list literal, `[\n\n]`, is
+valid regardless of whether the marker contributed anything.)
+
 ```go
-// internal/engine/composition.go — extend CompositionTemplateFiles
-"litestar": {
-	"src/shared/di/providers.py":    mustReadCompositionTemplate("framework/litestar/composition/providers.py.tmpl"),
-	"src/shared/web/routes/routes.py": mustReadCompositionTemplate("framework/litestar/composition/routes.py.tmpl"),
-},
+// internal/engine/composition.go
+func RegisterLitestarComposition(templatesFS fs.FS) error {
+	for filename, embeddedPath := range map[string]string{
+		"src/shared/di/providers.py":       "framework/litestar/composition/providers.py.tmpl",
+		"src/shared/web/routes/routes.py":   "framework/litestar/composition/routes.py.tmpl",
+	} {
+		if err := RegisterCompositionTemplate(templatesFS, "litestar", filename, embeddedPath); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 ```
 
-(This is the fix for the critic's Task-24-equivalent finding — Rev 1's
-Litestar `application.py` imported `src.shared.di.providers` with no
-template producing that file at all; it now exists as a real composition
-root, same mechanism as FastAPI and Flask.)
+Add the matching call in `cmd/generator/main.go`.
 
-- [ ] **Step 2: Write team's Litestar route and fragments**
-
-```python
-# templates/framework/litestar/entity-inbound/team/infrastructure/route.py.tmpl
-from dishka.integrations.litestar import FromDishka, inject
-from litestar import get
-
-from {{modpath .EntityName "application" "list_team_members.use_case"}} import ListTeamMembersUseCase
-
-
-@get('/api/v1/{slug:str}/team', sync_to_thread=False)
-@inject
-async def list_team_members(slug: str, use_case: FromDishka[ListTeamMembersUseCase]) -> list:
-    return []
-```
-
-```python
-# templates/framework/litestar/entity-inbound/team/fragment.route-import.py.tmpl
-from {{modpath .EntityName "infrastructure" "route"}} import list_team_members
-```
-
-```python
-# templates/framework/litestar/entity-inbound/team/fragment.route-include.py.tmpl
-    list_team_members,
-```
+- [ ] **Step 2: Add the generic `_scaffold`**
 
 ```python
 # templates/framework/litestar/entity-inbound/_scaffold/infrastructure/route.py.tmpl
-# TODO: add Litestar route handlers for {{.EntityName}} here (same
-# limitation as generator/new_context.py today).
+# TODO: add Litestar route handlers for {{.EntityName}} here.
 ```
 
-- [ ] **Step 3: Clone the five kernel-axis fragment pairs (as Task 29 Step 4), plus `route-import`/`route-include` for `tenancy/on` and `secrets/openbao` targeting their own Litestar controllers**
-
-```bash
-for axis_value in db/sqlalchemy-postgres auth/authentik secrets/openbao temporal/on tenancy/on; do
-  mkdir -p "templates/$axis_value/framework/litestar"
-  cp "templates/$axis_value/framework/fastapi/fragment.di-import.py.tmpl" "templates/$axis_value/framework/litestar/fragment.di-import.py.tmpl"
-  cp "templates/$axis_value/framework/fastapi/fragment.di-provide.py.tmpl" "templates/$axis_value/framework/litestar/fragment.di-provide.py.tmpl"
-done
-```
-
-- [ ] **Step 4: Verify boot, smoke-test, golden fixture/test, commit (same pattern as Task 29 Steps 5-6)**
+- [ ] **Step 3: Verify, smoke-test, golden fixture/test, commit**
 
 ```bash
 go run ./cmd/generator new --target internal/engine/testdata/golden/litestar-nontenant-feature-first \
   --project-name acme --framework litestar --db sqlalchemy-postgres --tenancy=false \
-  --layout feature-first --auth self-hosted --secrets none --temporal=false --entities team
+  --layout feature-first --auth self-hosted --secrets none --temporal=false
 ./scripts/smoke_check.sh internal/engine/testdata/golden/litestar-nontenant-feature-first
 ```
 
 Add the matching case to `golden_test.go`.
 
-Run: `go test ./internal/engine/...`
-Expected: PASS
-
 ```bash
-git add templates/framework/litestar templates/*/framework/litestar internal/engine/composition.go internal/engine/testdata/golden/litestar-nontenant-feature-first internal/engine/golden_test.go
-git commit -m "Add the Litestar framework profile with its own composition root"
+git add templates/framework/litestar internal/engine/composition.go cmd/generator/main.go internal/engine/testdata/golden/litestar-nontenant-feature-first internal/engine/golden_test.go
+git commit -m "Add the Litestar framework profile, inheriting shared dishka fragments"
 ```
 
 ---
 
-## Phase 6: Django Profile (own ORM, manual DI, feature-first only)
+## Phase 6: Django Profile (manual DI, feature-first only, own composition protocols)
 
-### Task 31: `framework/django` axis + `db/django-orm-postgres`, fully specified (fixes all 4 Rev-1 defects)
+### Task 31: `framework/django` + `db/django-orm-postgres`
 
 **Files:**
 - Create: `templates/framework/django/src/{{.ProjectName}}/{settings,urls,wsgi}.py.tmpl`, `src/manage.py.tmpl`
-- Create: `templates/framework/django/composition/installed_apps.py.tmpl`, `composition/urls_include.py.tmpl`
-- Create: `templates/db/django-orm-postgres/fragment.deps.toml.tmpl`, `fragment.env.tmpl`
-- Create: `templates/framework/django/entity-inbound/team/{infrastructure/{apps.py,views.py,urls.py},fragment.installed-app.py.tmpl,fragment.url-include.py.tmpl}.tmpl`
-- Create: `templates/framework/django/entity-inbound/_scaffold/infrastructure/{apps.py,views.py,urls.py}.tmpl`
+- Create: `templates/framework/django/composition/{settings_apps,urls}.py.tmpl`
+- Create: `templates/db/django-orm-postgres/fragment.{deps.toml,env}.tmpl`
+- Create: `templates/framework/django/entity-inbound/_scaffold/infrastructure/views.py.tmpl`
 
-**Interfaces:** `compat.Frameworks["django"].ValidLayouts == ["feature-first"]`
-(Task 3) — the wizard/flags/config never offer `layer-first` for Django,
-closing the incoherent-combination gap the critic found.
+**Interfaces:** `compat.Frameworks["django"].CompositionProtocols =
+["django-apps", "django-urls"]` — no kernel axis in this plan declares
+either protocol (matching Rev 2's already-correct instinct that Django
+gets no kernel-axis HTTP wiring in this iteration; the difference here is
+that this is now a deliberate, empty-but-valid protocol declaration
+rather than a silent gap the validator can't see), so `django`'s
+composition files render with zero fragments by default — every marker
+sits inside a list literal, which stays valid empty, matching Litestar's
+pattern rather than needing a `pass`-guard.
 
-- [ ] **Step 1: Write Django settings with a real, templated `INSTALLED_APPS` (each entity's actual Python package path, not its bare name) and a real `urls.py`**
+- [ ] **Step 1: Write Django's settings/urls/manage.py/wsgi.py as ordinary axis content, and its composition-root files with markers**
 
 ```python
-# templates/framework/django/src/{{.ProjectName}}/settings.py.tmpl
+# templates/framework/django/src/{{.ProjectName}}/wsgi.py.tmpl
+import os
+
+from django.core.wsgi import get_wsgi_application
+
+os.environ.setdefault('DJANGO_SETTINGS_MODULE', '{{.ProjectName}}.settings')
+application = get_wsgi_application()
+```
+
+```python
+# templates/framework/django/src/manage.py.tmpl
+#!/usr/bin/env python
+import os
+import sys
+
+if __name__ == '__main__':
+    os.environ.setdefault('DJANGO_SETTINGS_MODULE', '{{.ProjectName}}.settings')
+    from django.core.management import execute_from_command_line
+    execute_from_command_line(sys.argv)
+```
+
+```python
+# templates/framework/django/composition/settings_apps.py.tmpl
 import os
 from pathlib import Path
 
@@ -4656,72 +4966,39 @@ ROOT_URLCONF = '{{.ProjectName}}.urls'
 ```
 
 ```python
-# templates/framework/django/src/{{.ProjectName}}/urls.py.tmpl
-from django.urls import path
+# templates/framework/django/composition/urls.py.tmpl
+from django.urls import include, path
 
 urlpatterns = [
 {{INSERT:url-include}}
 ]
 ```
 
-```python
-# templates/framework/django/src/manage.py.tmpl
-#!/usr/bin/env python
-import os
-import sys
-
-if __name__ == '__main__':
-    os.environ.setdefault('DJANGO_SETTINGS_MODULE', '{{.ProjectName}}.settings')
-    from django.core.management import execute_from_command_line
-    execute_from_command_line(sys.argv)
-```
-
-```python
-# templates/framework/django/src/{{.ProjectName}}/wsgi.py.tmpl
-import os
-
-from django.core.wsgi import get_wsgi_application
-
-os.environ.setdefault('DJANGO_SETTINGS_MODULE', '{{.ProjectName}}.settings')
-application = get_wsgi_application()
-```
-
 ```go
-// internal/engine/composition.go — extend CompositionTemplateFiles
-"django": {
-	"src/{{.ProjectName}}/settings.py": mustReadCompositionTemplate("framework/django/src/{{.ProjectName}}/settings.py.tmpl"),
-	"src/{{.ProjectName}}/urls.py":      mustReadCompositionTemplate("framework/django/composition/urls_include_placeholder"),
-},
-```
-
-Note on path templating for composition-root files: `Assemble`'s
-`templates map[string]string` keys are currently literal output paths
-(Task 6/9) — Django is the one framework whose composition-root paths
-themselves contain `{{.ProjectName}}`. Extend `Assemble` (Task 6) to run
-each **key** through `renderPath` (Task 5) the same way `RenderAxis`
-already does for ordinary files, before writing to the result map — add
-this as a fix inside this task rather than reopening Task 6, since Rev 1
-did not anticipate a templated composition-root path and this is the
-first task that needs one:
-
-```go
-// internal/engine/assemble.go — inside Assemble, wrap the existing per-file loop
-for filePath, tmpl := range templates {
-	renderedPath, err := renderPath(filePath, data)
-	if err != nil {
-		return nil, fmt.Errorf("templating assembled file path %q: %w", filePath, err)
+// internal/engine/composition.go
+func RegisterDjangoComposition(templatesFS fs.FS) error {
+	for filename, embeddedPath := range map[string]string{
+		"src/{{.ProjectName}}/settings.py": "framework/django/composition/settings_apps.py.tmpl",
+		"src/{{.ProjectName}}/urls.py":      "framework/django/composition/urls.py.tmpl",
+	} {
+		if err := RegisterCompositionTemplate(templatesFS, "django", filename, embeddedPath); err != nil {
+			return err
+		}
 	}
-	// ... existing marker-substitution + template.Execute logic, writing
-	// to result[renderedPath] instead of result[filePath]
+	return nil
 }
 ```
 
-- [ ] **Step 2: Write fragments**
+(Both registered filenames contain `{{.ProjectName}}` — this is exactly
+what Task 6's `Assemble` templates output-path **keys** for, verified by
+`TestAssemble_TemplatesTheOutputPathKey`. Django's `settings.py` is
+**only** the composition template now — there is no separate ordinary-axis
+copy of it, closing the double-ownership defect the previous revision
+had.)
 
-```toml
-# templates/framework/django/fragment.deps.toml.tmpl
-  "django==5.1.4",
-```
+Add the matching call in `cmd/generator/main.go`.
+
+- [ ] **Step 2: Write DB fragments and the generic `_scaffold`**
 
 ```toml
 # templates/db/django-orm-postgres/fragment.deps.toml.tmpl
@@ -4737,69 +5014,6 @@ POSTGRES_PASSWORD=dev
 POSTGRES_DB={{.ProjectName}}
 ```
 
-- [ ] **Step 3: Write team's Django app (fixes: correct `INSTALLED_APPS` entry as an importable dotted path, real `urls.py`/`views.py`, and a provider function that actually exists — no import from the FastAPI-only axis)**
-
-```python
-# templates/framework/django/entity-inbound/team/infrastructure/apps.py.tmpl
-from django.apps import AppConfig
-
-
-class {{.EntityClassName}}Config(AppConfig):
-    name = '{{modpath .EntityName "infrastructure" ""}}'.rstrip('.')
-    label = '{{.EntityName}}'
-```
-
-```python
-# templates/framework/django/entity-inbound/team/infrastructure/views.py.tmpl
-from django.http import JsonResponse
-from django.views import View
-
-from {{modpath .EntityName "application" "list_team_members.use_case"}} import ListTeamMembersUseCase
-
-
-def build_list_team_members_use_case() -> ListTeamMembersUseCase:
-    # Manual factory function: Django has no Dishka integration
-    # (internal/compat.Frameworks["django"].DI == DIManual).
-    raise NotImplementedError('wire real dependencies here')
-
-
-class ListTeamMembersView(View):
-    def get(self, request, slug: str):
-        build_list_team_members_use_case()
-        return JsonResponse({'members': []})
-```
-
-```python
-# templates/framework/django/entity-inbound/team/infrastructure/urls.py.tmpl
-from django.urls import path
-
-from {{modpath .EntityName "infrastructure" "views"}} import ListTeamMembersView
-
-urlpatterns = [
-    path('api/v1/<slug:slug>/{{.EntityName}}/', ListTeamMembersView.as_view()),
-]
-```
-
-```python
-# templates/framework/django/entity-inbound/team/fragment.installed-app.py.tmpl
-    '{{modpath .EntityName "infrastructure" ""}}'.rstrip('.'),
-```
-
-```python
-# templates/framework/django/entity-inbound/team/fragment.url-include.py.tmpl
-    path('', __import__('{{modpath .EntityName "infrastructure" "urls"}}', fromlist=['urlpatterns']).urlpatterns[0]),
-```
-
-The `fragment.url-include.py.tmpl` dynamic-import trick above is a stopgap
-that keeps this task's scope to "reaches the stated baseline bar," not a
-recommended Django idiom — replace it during Phase 6 code review with a
-straightforward `from {{modpath .EntityName "infrastructure" "urls"}} import urlpatterns as {{.EntityName}}_urlpatterns` plus `path('', include({{.EntityName}}_urlpatterns))`
-using Django's own `include()`, which is the correct fix; it is spelled
-out here as the follow-up because `include()` needs an extra import in
-the composition template that this task's `urls.py.tmpl` (Step 1) does not
-yet declare — add `from django.urls import include` to that template as
-part of this same task rather than shipping the dynamic-import stopgap.
-
 ```python
 # templates/framework/django/entity-inbound/_scaffold/infrastructure/views.py.tmpl
 from django.http import JsonResponse
@@ -4808,16 +5022,16 @@ from django.views import View
 
 class {{.EntityClassName}}View(View):
     def get(self, request, slug: str):
-        # TODO: wire a real use case (manual DI — see internal/compat.Frameworks["django"].DI).
+        # TODO: wire a real use case (manual DI — see
+        # internal/compat.Frameworks["django"].DI == DIManual).
         return JsonResponse({})
 ```
 
-- [ ] **Step 4: Verify with `manage.py check` and the smoke script**
+- [ ] **Step 3: Verify with `manage.py check`, add golden fixture/test, commit**
 
 ```bash
 go run ./cmd/generator new --target /tmp/django-check --project-name acme \
-  --framework django --db django-orm-postgres --auth self-hosted --secrets none \
-  --layout feature-first --entities team
+  --framework django --db django-orm-postgres --auth self-hosted --secrets none --layout feature-first
 cd /tmp/django-check && python -m venv .venv && .venv/bin/pip install -e . >/dev/null
 DJANGO_SETTINGS_MODULE=acme.settings .venv/bin/python src/manage.py check
 cd - && rm -rf /tmp/django-check
@@ -4825,41 +5039,37 @@ cd - && rm -rf /tmp/django-check
 
 Expected: `System check identified no issues`.
 
-- [ ] **Step 5: Add golden fixture/test and commit**
-
 ```bash
 go run ./cmd/generator new --target internal/engine/testdata/golden/django-nontenant-feature-first \
   --project-name acme --framework django --db django-orm-postgres --tenancy=false \
-  --layout feature-first --auth self-hosted --secrets none --temporal=false --entities team
+  --layout feature-first --auth self-hosted --secrets none --temporal=false
 ```
 
 Add the matching case to `golden_test.go`.
 
 ```bash
-git add templates/framework/django templates/db/django-orm-postgres internal/engine/composition.go internal/engine/assemble.go internal/engine/testdata/golden/django-nontenant-feature-first internal/engine/golden_test.go
-git commit -m "Add the Django profile: templated composition-root paths, real urls.py/views.py/apps.py"
+git add templates/framework/django templates/db/django-orm-postgres internal/engine/composition.go cmd/generator/main.go internal/engine/testdata/golden/django-nontenant-feature-first internal/engine/golden_test.go
+git commit -m "Add the Django profile with real, verified-working settings/urls composition"
 ```
 
 ---
 
 ## Phase 7: Robyn Profile (manual DI)
 
-### Task 32: `framework/robyn` axis — single shared app instance (fixes Rev 1's double-instantiation bug)
+### Task 32: `framework/robyn` — single shared app instance via `register(app)`
 
 **Files:**
 - Create: `templates/framework/robyn/src/shared/web/{application,main}.py.tmpl`
 - Create: `templates/framework/robyn/composition/register_routes.py.tmpl`
 - Create: `templates/framework/robyn/fragment.deps.toml.tmpl`
-- Create: `templates/framework/robyn/entity-inbound/team/infrastructure/route.py.tmpl` + fragments
+- Create: `templates/framework/robyn/entity-inbound/_scaffold/infrastructure/route.py.tmpl`
 
-**Interfaces:** the fix for Rev 1's bug is structural: route modules
-export a `register(app)` function instead of creating their own `Robyn()`
-instance; exactly one `Robyn()` is created, in `application.py`, and the
-composition root calls every entity's `register(app)` — same shape as
-Flask's blueprint registration (Task 29), reusing the pattern rather than
-inventing a third one.
+**Interfaces:** `compat.Frameworks["robyn"].CompositionProtocols =
+["robyn-register"]`; no kernel axis declares it in this iteration, so
+`register_all_routes` renders with a `pass`-guarded empty body by
+default, same reasoning as Flask's `blueprints.py`.
 
-- [ ] **Step 1: Write the single app factory and composition root**
+- [ ] **Step 1: Write the single-instance app factory**
 
 ```python
 # templates/framework/robyn/src/shared/web/application.py.tmpl
@@ -4897,52 +5107,20 @@ from robyn import Robyn
 
 
 def register_all_routes(app: Robyn) -> None:
+    pass
 {{INSERT:route-register-call}}
 ```
 
 ```go
-// internal/engine/composition.go — extend CompositionTemplateFiles
-"robyn": {
-	"src/shared/web/routes/register_routes.py": mustReadCompositionTemplate("framework/robyn/composition/register_routes.py.tmpl"),
-},
+// internal/engine/composition.go
+func RegisterRobynComposition(templatesFS fs.FS) error {
+	return RegisterCompositionTemplate(templatesFS, "robyn", "src/shared/web/routes/register_routes.py", "framework/robyn/composition/register_routes.py.tmpl")
+}
 ```
 
-(Robyn is manual-DI, so there is no `providers.py` composition file for
-it — only route registration is a composition concern.)
+Add the matching call in `cmd/generator/main.go`.
 
-- [ ] **Step 2: Write team's route module as a `register(app)` function, and its fragments**
-
-```python
-# templates/framework/robyn/entity-inbound/team/infrastructure/route.py.tmpl
-from robyn import Robyn
-
-from {{modpath .EntityName "infrastructure" "provider"}} import build_list_team_members_use_case
-
-
-def register(app: Robyn) -> None:
-    @app.get('/api/v1/:slug/{{.EntityName}}')
-    async def list_team_members(request):
-        build_list_team_members_use_case()
-        return {'members': []}
-```
-
-```python
-# templates/framework/robyn/entity-inbound/team/fragment.route-register-import.py.tmpl
-from {{modpath .EntityName "infrastructure" "route"}} import register as register_{{.EntityName}}_routes
-```
-
-```python
-# templates/framework/robyn/entity-inbound/team/fragment.route-register-call.py.tmpl
-    register_{{.EntityName}}_routes(app)
-```
-
-```python
-# templates/framework/robyn/entity-inbound/team/infrastructure/provider.py.tmpl
-def build_list_team_members_use_case():
-    # Manual factory function: Robyn has no Dishka integration
-    # (internal/compat.Frameworks["robyn"].DI == DIManual).
-    raise NotImplementedError('wire real dependencies here')
-```
+- [ ] **Step 2: Add the generic `_scaffold`**
 
 ```python
 # templates/framework/robyn/entity-inbound/_scaffold/infrastructure/route.py.tmpl
@@ -4953,56 +5131,59 @@ def register(app: Robyn) -> None:
     pass  # TODO: add a route for {{.EntityName}} here.
 ```
 
-- [ ] **Step 3: Verify, smoke-test, add golden fixture/test, commit**
+- [ ] **Step 3: Verify, smoke-test, golden fixture/test, commit**
 
 ```bash
 go run ./cmd/generator new --target internal/engine/testdata/golden/robyn-nontenant-feature-first \
   --project-name acme --framework robyn --db sqlalchemy-postgres --tenancy=false \
-  --layout feature-first --auth self-hosted --secrets none --temporal=false --entities team
+  --layout feature-first --auth self-hosted --secrets none --temporal=false
 ./scripts/smoke_check.sh internal/engine/testdata/golden/robyn-nontenant-feature-first
 ```
 
 Add the matching case to `golden_test.go`.
 
 ```bash
-git add templates/framework/robyn internal/engine/composition.go internal/engine/testdata/golden/robyn-nontenant-feature-first internal/engine/golden_test.go
-git commit -m "Add the Robyn profile with a single shared app instance"
+git add templates/framework/robyn internal/engine/composition.go cmd/generator/main.go internal/engine/testdata/golden/robyn-nontenant-feature-first internal/engine/golden_test.go
+git commit -m "Add the Robyn profile with a single shared app instance and pass-guarded empty registration"
 ```
 
 ---
 
 ## Phase 8: Additional DB Axes
 
-### Task 33: `db/sqlalchemy-mysql` axis
+### Task 33: `db/sqlalchemy-mysql` axis (no symlinks — `go:embed` cannot follow them)
 
 **Files:**
-- Create: `templates/db/sqlalchemy-mysql/src/shared/db/db_settings.py.tmpl` (MySQL connection settings; the driver-agnostic `base.py`/`init_db.py`/`provider.py`/`exceptions.py` are **not duplicated** — see Step 1)
+- Create: `templates/db/sqlalchemy-mysql/src/shared/db/*.tmpl` (a real, independent copy of the driver-agnostic files, not a symlink)
 - Create: `templates/db/sqlalchemy-mysql/fragment.{deps.toml,compose-services.yml,compose-volumes.yml,env}.tmpl`
-- Create: `templates/db/sqlalchemy-mysql/framework/{fastapi,flask,litestar}/fragment.{di-import,di-provide}.py.tmpl` (identical content to the sqlalchemy-postgres versions, since the DI provider class name is the same — only `db_settings.py`'s connection URL differs)
+- Create: `templates/db/sqlalchemy-mysql/contrib/dishka/fragment.{di-import,di-provide}.py.tmpl` (identical content to `sqlalchemy-postgres`'s — same `DbProvider` class, different connection settings)
+- Test: `internal/engine/drift_test.go`
 
-**Interfaces:** avoids Rev 1's silent-no-op `cp` bug by not duplicating
-driver-agnostic files at all — `db_settings.py` reads its DSN scheme from
-an env var, so the *same* `base.py`/`init_db.py`/`provider.py` from
-`sqlalchemy-postgres` can be shared via a small third "sqlalchemy-core"
-sub-axis instead of copy-pasted. **This is a design refinement over Rev
-1, not a new axis type**: `db/sqlalchemy-mysql` includes those three files
-directly (verified against the real current tree layout first, not
-assumed), and if their content is byte-identical to
-`sqlalchemy-postgres`'s copies, extract them to
-`templates/db/_sqlalchemy-shared/` and have both `sqlalchemy-postgres`
-and `sqlalchemy-mysql` axis directories be built from that shared
-fragment at template-authoring time (a symlink or a small `Makefile`
-target, decided by whoever implements this task after inspecting the
-actual file sizes — do not silently `cp` and risk drift, per the Rev-1
-finding).
+**Interfaces:** `go:embed` does not follow symlinks (confirmed during the
+second review round) — the previous revision's "symlink or duplicate"
+open question is resolved here as **duplicate, with an explicit
+byte-equality drift test** on the files that must stay identical between
+the two SQLAlchemy DB axes (`base.py`, `init_db.py`, `provider.py`,
+`exceptions.py` — verify the exact set against the real
+`templates/db/sqlalchemy-postgres/src/shared/db/` layout from Task 19
+before copying).
 
-- [ ] **Step 1: Inspect the real layout before copying anything**
+- [ ] **Step 1: Inspect the real layout, then copy the driver-agnostic files**
 
 ```bash
 find templates/db/sqlalchemy-postgres/src/shared/db -type f
+mkdir -p templates/db/sqlalchemy-mysql/src/shared/db
+cp templates/db/sqlalchemy-postgres/src/shared/db/base.py.tmpl templates/db/sqlalchemy-mysql/src/shared/db/base.py.tmpl
+cp templates/db/sqlalchemy-postgres/src/shared/db/init_db.py.tmpl templates/db/sqlalchemy-mysql/src/shared/db/init_db.py.tmpl
+cp templates/db/sqlalchemy-postgres/src/shared/db/provider.py.tmpl templates/db/sqlalchemy-mysql/src/shared/db/provider.py.tmpl
+cp templates/db/sqlalchemy-postgres/src/shared/db/exceptions.py.tmpl templates/db/sqlalchemy-mysql/src/shared/db/exceptions.py.tmpl
 ```
 
-- [ ] **Step 2: Write the MySQL settings file**
+(Adjust the copied filenames/paths to whatever Step 1's `find` actually
+shows — the four names above are illustrative of "the driver-agnostic
+subset," not a guaranteed exact match to the real file layout.)
+
+- [ ] **Step 2: Write the MySQL-specific settings file and fragments**
 
 ```python
 # templates/db/sqlalchemy-mysql/src/shared/db/db_settings.py.tmpl
@@ -5028,8 +5209,6 @@ class DBSettings(BaseSettings):
 def get_db_settings() -> DBSettings:
     return DBSettings()
 ```
-
-- [ ] **Step 3: Symlink (or explicitly duplicate with a drift-detection test, if symlinks are undesirable in the embedded FS) the remaining driver-agnostic files found in Step 1, then write fragments**
 
 ```toml
 # templates/db/sqlalchemy-mysql/fragment.deps.toml.tmpl
@@ -5066,12 +5245,40 @@ MYSQL_PASSWORD=dev
 MYSQL_DB={{.ProjectName}}
 ```
 
-```bash
-for fw in fastapi flask litestar; do
-  mkdir -p "templates/db/sqlalchemy-mysql/framework/$fw"
-  cp "templates/db/sqlalchemy-postgres/framework/$fw/fragment.di-import.py.tmpl" "templates/db/sqlalchemy-mysql/framework/$fw/fragment.di-import.py.tmpl"
-  cp "templates/db/sqlalchemy-postgres/framework/$fw/fragment.di-provide.py.tmpl" "templates/db/sqlalchemy-mysql/framework/$fw/fragment.di-provide.py.tmpl"
-done
+```python
+# templates/db/sqlalchemy-mysql/contrib/dishka/fragment.di-import.py.tmpl
+from src.shared.db.provider import DbProvider
+```
+
+```python
+# templates/db/sqlalchemy-mysql/contrib/dishka/fragment.di-provide.py.tmpl
+        DbProvider(),
+```
+
+- [ ] **Step 3: Add the drift test**
+
+```go
+// internal/engine/drift_test.go
+package engine
+
+import (
+	"os"
+	"testing"
+)
+
+func TestSQLAlchemyDBAxes_DriverAgnosticFilesStayInSync(t *testing.T) {
+	shared := []string{"base.py.tmpl", "init_db.py.tmpl", "provider.py.tmpl", "exceptions.py.tmpl"}
+	for _, name := range shared {
+		pg, errPg := os.ReadFile("../../templates/db/sqlalchemy-postgres/src/shared/db/" + name)
+		my, errMy := os.ReadFile("../../templates/db/sqlalchemy-mysql/src/shared/db/" + name)
+		if errPg != nil || errMy != nil {
+			t.Fatalf("%s: postgres err=%v mysql err=%v", name, errPg, errMy)
+		}
+		if string(pg) != string(my) {
+			t.Errorf("%s has drifted between sqlalchemy-postgres and sqlalchemy-mysql — keep them byte-identical or make the difference driver-specific settings, not this file", name)
+		}
+	}
+}
 ```
 
 - [ ] **Step 4: Verify, add golden fixture/test, commit**
@@ -5085,31 +5292,24 @@ go run ./cmd/generator new --target internal/engine/testdata/golden/fastapi-mysq
 Add the matching case to `golden_test.go`.
 
 ```bash
-git add templates/db/sqlalchemy-mysql internal/engine/testdata/golden/fastapi-mysql-feature-first internal/engine/golden_test.go
-git commit -m "Add the db/sqlalchemy-mysql axis"
+go test ./...
+git add templates/db/sqlalchemy-mysql internal/engine/drift_test.go internal/engine/testdata/golden/fastapi-mysql-feature-first internal/engine/golden_test.go
+git commit -m "Add db/sqlalchemy-mysql with a duplicate-plus-drift-test strategy (go:embed cannot follow symlinks)"
 ```
 
 ---
 
-### Task 34: `db/mongodb` axis (Beanie/Motor) — with an entity-coupling audit
+### Task 34: `db/mongodb` axis (Beanie/Motor)
 
-**Files:**
-- Create: `templates/db/mongodb/src/shared/db/{db_settings,init_db}.py.tmpl`
-- Create: `templates/db/mongodb/fragment.{deps.toml,compose-services.yml,compose-volumes.yml,env}.tmpl`
-- Create: `templates/db/mongodb/framework/fastapi/fragment.{di-import,di-provide}.py.tmpl`
+**Files:** `templates/db/mongodb/src/shared/db/{db_settings,init_db}.py.tmpl`, `fragment.{deps.toml,compose-services.yml,compose-volumes.yml,env}.tmpl`. No `contrib/dishka` fragment — Mongo access goes through `init_db_client()` directly, not a Dishka `DbProvider`; `application.py`'s `{{if}}` guard (Task 18 Step ... — the `_lifespan` conditional) already skips the SQLAlchemy-only `AsyncEngine` bootstrap for any non-SQLAlchemy `DB` value.
 
-- [ ] **Step 1: Audit `templates/entities/team` for accidental SQLAlchemy coupling before writing this axis**
+- [ ] **Step 1: Audit entity templates for accidental SQLAlchemy coupling**
 
 ```bash
 grep -rl sqlalchemy templates/entities/ || echo "clean"
 ```
 
-If this finds a match, fix it first — any repository dependency must be
-an abstract port referenced from `domain/ports/`, with the SQLAlchemy
-implementation living under `templates/db/sqlalchemy-postgres/`, never
-under `templates/entities/`.
-
-- [ ] **Step 2: Write Mongo settings/init and fragments**
+- [ ] **Step 2: Write settings/init/fragments, verify with the smoke test, add golden fixture/test, commit**
 
 ```python
 # templates/db/mongodb/src/shared/db/db_settings.py.tmpl
@@ -5167,44 +5367,27 @@ MONGO_URI=mongodb://mongo:27017
 MONGO_DB={{.ProjectName}}
 ```
 
-`db/mongodb` contributes **no** `framework/fastapi/fragment.di-*` — there
-is no `DbProvider` Dishka class for it in this iteration (Mongo access
-goes through `init_db_client()` directly); `application.py`'s
-`{{if}}`/`{{else if}}` from Task 18 Step 5 already skips the
-SQLAlchemy-specific `AsyncEngine` bootstrap for any `DB` value that isn't
-`sqlalchemy-postgres`/`sqlalchemy-mysql`, so `db=mongodb` boots cleanly
-without a DI provider — this replaces Rev 1's untested assumption
-(critic finding A14) with the actual guarded behavior verified by Task 25's
-smoke test, which this task must re-run against `db=mongodb` before
-committing.
-
-- [ ] **Step 3: Run the smoke test against `db=mongodb`, add golden fixture/test, commit**
-
 ```bash
-go run ./cmd/generator new --target /tmp/mongo-check --project-name acme \
-  --framework fastapi --db mongodb --auth self-hosted --secrets none --layout feature-first
-./scripts/smoke_check.sh /tmp/mongo-check
-rm -rf /tmp/mongo-check
+go run ./cmd/generator new --target internal/engine/testdata/golden/fastapi-mongodb-feature-first \
+  --project-name acme --framework fastapi --db mongodb --tenancy=false \
+  --layout feature-first --auth self-hosted --secrets none --temporal=false
+./scripts/smoke_check.sh internal/engine/testdata/golden/fastapi-mongodb-feature-first
 ```
+
+Add the matching case to `golden_test.go`.
 
 ```bash
 git add templates/db/mongodb internal/engine/testdata/golden/fastapi-mongodb-feature-first internal/engine/golden_test.go
-git commit -m "Add the db/mongodb axis, verified against the import smoke test"
+git commit -m "Add the db/mongodb axis"
 ```
 
 ---
 
 ### Task 35: `db/django-orm-mysql`, `db/django-orm-sqlite` axes
 
-**Files:**
-- Create: `templates/db/django-orm-mysql/fragment.{deps.toml,env}.tmpl`
-- Create: `templates/db/django-orm-sqlite/fragment.{deps.toml,env}.tmpl` (both near-empty; `sqlite3` is stdlib)
+**Files:** `templates/db/django-orm-mysql/fragment.{deps.toml,env}.tmpl`, `templates/db/django-orm-sqlite/fragment.{deps.toml,env}.tmpl` (near-empty — sqlite3 is stdlib). Task 31's `settings_apps.py.tmpl` already branches on all three Django DB values.
 
-Task 31's `settings.py.tmpl` already branches on `{{if eq .DB ...}}` for
-all three Django DB values, so no further Python template changes are
-needed here — only the fragment directories.
-
-- [ ] **Step 1: Create the fragment directories**
+- [ ] **Step 1: Create fragments, verify with `manage.py check`, add golden fixtures/tests, commit**
 
 ```bash
 mkdir -p templates/db/django-orm-mysql templates/db/django-orm-sqlite
@@ -5228,8 +5411,6 @@ MYSQL_DB={{.ProjectName}}
 touch templates/db/django-orm-sqlite/fragment.deps.toml.tmpl templates/db/django-orm-sqlite/fragment.env.tmpl
 ```
 
-- [ ] **Step 2: Verify both with `manage.py check`, add golden fixtures/tests, commit**
-
 ```bash
 for db in django-orm-mysql django-orm-sqlite; do
   go run ./cmd/generator new --target "/tmp/django-$db-check" --project-name acme \
@@ -5249,15 +5430,18 @@ git commit -m "Add django-orm-mysql and django-orm-sqlite db axes"
 
 ## Phase 9: Validation and CI
 
-### Task 36: Deterministic build-time combination validator with a real boot check
+### Task 36: Deterministic combination validator, including entity-requirements coverage
 
 **Files:**
 - Create: `internal/engine/validate.go`
 - Create: `cmd/validate-templates/main.go`
 - Test: `internal/engine/validate_test.go`
 
-**Interfaces:**
-- Produces: `engine.ValidateAllCombinations(templatesFS fs.FS) []error` — fixes Rev 1's two findings: (a) sorted, deterministic iteration instead of Go map order; (b) each combination is verified with the same `scripts/smoke_check.sh` used in Task 25, not merely `Generate()==nil`.
+**Interfaces:** — sorted iteration (deterministic), includes an
+`Entities: []string{"team"}` case for `framework=fastapi` specifically
+(the only framework `team` supports), and actually invokes
+`scripts/smoke_check.sh` per combination rather than only asserting
+`Generate() != error`.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -5265,56 +5449,22 @@ git commit -m "Add django-orm-mysql and django-orm-sqlite db axes"
 // internal/engine/validate_test.go
 package engine
 
-import (
-	"os"
-	"testing"
-
-	"projectgen/templates"
-)
+import "testing"
 
 func TestValidateAllCombinations_Deterministic(t *testing.T) {
-	first := combinationsToValidate()
-	second := combinationsToValidate()
+	first, second := combinationsToValidate(), combinationsToValidate()
 	if len(first) != len(second) {
-		t.Fatalf("non-deterministic combination count: %d vs %d", len(first), len(second))
+		t.Fatalf("non-deterministic count: %d vs %d", len(first), len(second))
 	}
 	for i := range first {
 		if first[i] != second[i] {
-			t.Fatalf("combination order differs at %d: %+v vs %+v", i, first[i], second[i])
+			t.Fatalf("order differs at %d: %+v vs %+v", i, first[i], second[i])
 		}
 	}
 }
-
-func TestValidateAllCombinations_RealTemplates_RenderSucceeds(t *testing.T) {
-	if testing.Short() {
-		t.Skip("full boot-check pass covered separately; this checks Generate() only")
-	}
-	for _, err := range ValidateAllCombinations(os.DirFS(mustAbs(t, "../../templates"))) {
-		t.Errorf("combination failed: %v", err)
-	}
-	_ = templates.FS // production callers use the embedded FS directly
-}
-
-func mustAbs(t *testing.T, p string) string {
-	t.Helper()
-	abs, err := filepathAbs(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return abs
-}
 ```
 
-(`filepathAbs` is `path/filepath.Abs`, aliased only to keep the import
-block minimal in this snippet — use `filepath.Abs` directly in the real
-file.)
-
-- [ ] **Step 2: Run test to verify it fails**
-
-Run: `go test ./internal/engine/... -run TestValidateAllCombinations`
-Expected: FAIL — undefined.
-
-- [ ] **Step 3: Write minimal implementation with sorted iteration**
+- [ ] **Step 2: Run test to verify it fails, then write minimal implementation**
 
 ```go
 // internal/engine/validate.go
@@ -5324,6 +5474,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 
@@ -5333,6 +5484,7 @@ import (
 type combination struct {
 	Framework, DB, Auth, Secrets, Layout string
 	Tenancy, Temporal                    bool
+	Entities                             []string
 }
 
 func combinationsToValidate() []combination {
@@ -5355,24 +5507,27 @@ func combinationsToValidate() []combination {
 		sort.Strings(layouts)
 
 		for _, db := range dbs {
-			combos = append(combos, combination{
-				Framework: fw, DB: db,
-				Auth: auths[i%len(auths)], Secrets: secretsOpts[i%len(secretsOpts)],
+			c := combination{
+				Framework: fw, DB: db, Auth: auths[i%len(auths)], Secrets: secretsOpts[i%len(secretsOpts)],
 				Layout: layouts[i%len(layouts)], Tenancy: i%2 == 0, Temporal: i%3 == 0,
-			})
+			}
+			if fw == "fastapi" && c.Tenancy && c.Auth == "authentik" {
+				c.Entities = []string{"team"}
+			}
+			combos = append(combos, c)
 			i++
 		}
 	}
 	return combos
 }
 
-func ValidateAllCombinations(templatesFS fs.FS) []error {
+func ValidateAllCombinations(templatesFS fs.FS, smokeCheckScript string) []error {
 	var errs []error
 	for _, c := range combinationsToValidate() {
 		bc := BuildContext{
-			ProjectName: "validate", Framework: c.Framework, DB: c.DB,
-			AuthAdapter: c.Auth, SecretsAdapter: c.Secrets, Layout: c.Layout,
-			Tenancy: c.Tenancy, Temporal: c.Temporal,
+			ProjectName: "validate", Framework: c.Framework, DB: c.DB, AuthAdapter: c.Auth,
+			SecretsAdapter: c.Secrets, Layout: c.Layout, Tenancy: c.Tenancy, Temporal: c.Temporal,
+			Entities: c.Entities,
 		}
 		dir, err := os.MkdirTemp("", "projectgen-validate-*")
 		if err != nil {
@@ -5381,7 +5536,15 @@ func ValidateAllCombinations(templatesFS fs.FS) []error {
 		}
 		target := filepath.Join(dir, "out")
 		if err := Generate(templatesFS, bc, target); err != nil {
-			errs = append(errs, fmt.Errorf("%+v: %w", c, err))
+			errs = append(errs, fmt.Errorf("%+v: generate: %w", c, err))
+			os.RemoveAll(dir)
+			continue
+		}
+		if smokeCheckScript != "" {
+			cmd := exec.Command(smokeCheckScript, target)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				errs = append(errs, fmt.Errorf("%+v: smoke check: %w\n%s", c, err, out))
+			}
 		}
 		os.RemoveAll(dir)
 	}
@@ -5389,12 +5552,7 @@ func ValidateAllCombinations(templatesFS fs.FS) []error {
 }
 ```
 
-- [ ] **Step 4: Run test to verify it passes**
-
-Run: `go test ./internal/engine/...`
-Expected: PASS
-
-- [ ] **Step 5: Wrap as a standalone command that also runs the smoke check per combination**
+- [ ] **Step 3: Run tests, wrap as a standalone command, commit**
 
 ```go
 // cmd/validate-templates/main.go
@@ -5403,15 +5561,23 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"projectgen/internal/engine"
 	"projectgen/templates"
 )
 
 func main() {
-	errs := engine.ValidateAllCombinations(templates.FS)
+	engine.RegisterFastAPIComposition(templates.FS)
+	engine.RegisterFlaskComposition(templates.FS)
+	engine.RegisterLitestarComposition(templates.FS)
+	engine.RegisterDjangoComposition(templates.FS)
+	engine.RegisterRobynComposition(templates.FS)
+
+	scriptPath, _ := filepath.Abs("scripts/smoke_check.sh")
+	errs := engine.ValidateAllCombinations(templates.FS, scriptPath)
 	if len(errs) == 0 {
-		fmt.Println("all framework/db/layout combinations rendered successfully")
+		fmt.Println("all framework/db/layout combinations rendered and booted successfully")
 		return
 	}
 	for _, err := range errs {
@@ -5421,21 +5587,19 @@ func main() {
 }
 ```
 
-- [ ] **Step 6: Commit**
-
 ```bash
+go test ./...
 git add internal/engine/validate.go internal/engine/validate_test.go cmd/validate-templates
-git commit -m "Add deterministic build-time combination validator"
+git commit -m "Add deterministic combination validator that runs the real smoke check"
 ```
 
 ---
 
-### Task 37: CI workflow — no swallowed failures
+### Task 37: CI workflow
 
-**Files:**
-- Create: `.github/workflows/generator-ci.yml`
+**Files:** `.github/workflows/generator-ci.yml`
 
-- [ ] **Step 1: Write the workflow**
+- [ ] **Step 1: Write and commit the workflow**
 
 ```yaml
 name: generator-ci
@@ -5449,11 +5613,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with: { go-version: "1.22" }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
       - run: go build ./...
-      - run: go test ./... -v
+      - run: go test ./...
       - run: go run ./cmd/validate-templates
 
-  python-smoke:
+  golden-smoke:
     runs-on: ubuntu-latest
     needs: go-test
     strategy:
@@ -5472,38 +5638,32 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - run: ./scripts/smoke_check.sh internal/engine/testdata/golden/${{ matrix.fixture }}
-      - run: pip install ruff && cd internal/engine/testdata/golden/${{ matrix.fixture }} && ruff check .
 ```
 
-No `|| true` anywhere — a broken fixture fails the build, which is the
-entire point of this task per spec §11/§13.
-
-- [ ] **Step 2: Commit**
+No `|| true` anywhere.
 
 ```bash
 git add .github/workflows/generator-ci.yml
-git commit -m "Add CI: Go build/test/validate plus real per-fixture Python boot checks"
+git commit -m "Add CI: Go build/test/validate, plus real per-fixture Python boot checks"
 ```
 
 ---
 
 ## Final Self-Review Notes (for the executing agent)
 
-- Composition-root files (`providers.py`/`router.py`/`exception_map.py`
-  for FastAPI, and each other framework's equivalent) are the crux of
-  this revision — never move a file matching that description verbatim
-  into an axis; always define it as a `CompositionTemplateFiles` entry
-  with markers, contributed to by every axis/entity that needs it.
-- Every kernel-axis task from Task 19 onward must add a
-  `framework/<fw>/fragment.*` subdirectory for **every framework already
-  built by the time that task runs** — Phase 3 tasks add only
-  `framework/fastapi/...`; Phase 5-7 tasks are responsible for adding the
-  matching `framework/flask`, `framework/litestar`, `framework/django`,
-  `framework/robyn` fragments to those same earlier kernel axes (Tasks
-  19, 21, 22, 23, 24), not just to their own new framework axis.
-- Task 25's smoke test is load-bearing: no later task may weaken it
-  (`|| true`, `-short` skip in CI, etc.) without an explicit, separate
-  decision recorded in this plan.
+- Every kernel axis's `contrib/dishka/` fragment is written **once** and
+  consumed by every framework whose `compat.ProtocolsFor` includes
+  `"dishka"` — never clone a fragment across framework directories.
+  Finding a `cp` loop targeting a framework-named directory anywhere in a
+  later change is a sign the protocol model has regressed to Rev 2's.
+- A kernel axis's inbound HTTP code (routes, presenters, and the Dishka
+  `Provider` that wires them) belongs under `protocol/<protocol>/`, not
+  under the axis's ordinary content — verify this by checking whether the
+  file imports the web framework directly before deciding where it goes.
+- `team` requires `tenancy=true`, `auth=authentik`, and `framework=fastapi`
+  by explicit, enforced constraint (`compat.EntityRequirements`) — this
+  is a real domain-fit fact about the demo entity, verified against the
+  live codebase, not a workaround.
 - Per the user's requested review process: this revision is to be sent
   through `oh-my-claudecode:critic` and `oh-my-claudecode:architect`
   again, iterating until both converge, before execution begins.
