@@ -460,3 +460,80 @@ categories), golden fixtures polluted by running the smoke check inside
 the fixture directory itself, and several smaller issues — are plan-level
 defects with concrete, narrow fixes, addressed directly in the plan's
 next revision rather than requiring further spec changes.
+
+## 15. Third Amendment (2026-09-12, post third-round review)
+
+A third review round, against the plan revision implementing §14, found
+the protocol-keyed composition mechanism itself sound (neither reviewer
+asked for it to be reopened) but surfaced one more layer of the same
+"an axis assumes another axis is active" defect family, now at
+**kernel-axis-to-kernel-axis** and **framework-axis-to-kernel-axis**
+granularity rather than the composition-root or kernel-axis-to-framework
+granularity §13/§14 already closed:
+
+**15.1 — `tenancy`'s real outbound adapters are not actually
+axis-independent; they are the tenant registry's fixed implementation.**
+Reading the live code (again, during this amendment, not from memory):
+`TenantProvisioner`'s outbound adapters call Authentik directly (identity
+groups), write to a Postgres-backed tenant registry, and reference
+OpenBao's tenant secret namespace — this is not incidental coupling to be
+engineered away, it is what tenant provisioning *is* in this codebase
+(consistent with `docs/architecture.md`'s own description of the
+Tenant Zero bootstrap). **Fix:** `tenancy=true` is a compat-enforced
+combination, not an independently swappable axis: it requires
+`auth=authentik`, `db` to be a `sqlalchemy-*` variant, and
+`secrets=openbao`. `temporal` remains genuinely independent (the
+`NullTemporalTenancyAdapter` precedent already existing in the codebase
+is real optionality, not simulated). This is the same enforcement
+pattern §14's `EntityRequirements` already established for `team`,
+applied one level up, to an axis rather than an entity.
+
+**15.2 — A framework-owned file that only makes sense combined with a
+specific kernel axis belongs under that axis's `protocol/<protocol>/`
+subtree, not under the framework's ordinary content — even when the file
+originated inside the framework's own directory tree in the source
+codebase.** `src/shared/web/bootstrap.py` (Tenant Zero provisioning) is
+physically located under `shared/web/` in the current repository, which
+made it look like ordinary FastAPI-axis content; it is tenancy-specific
+in every way that matters (imports `TenantContext` and every tenancy
+use-case module) and must move to
+`tenancy/on/protocol/fastapi-router/src/shared/web/bootstrap.py`, with
+`application.py`'s import of it (not just its call site) guarded by
+`{{if .Tenancy}}`. The general rule: classify a file by what it actually
+imports, never by which top-level source directory it currently lives
+under.
+
+**15.3 — A guarded call site is not sufficient; the corresponding import
+must be guarded identically, and a module split may be required when one
+file mixes an always-needed export with a conditionally-needed one.**
+`temporal_tenancy_adapter.py` exports both `TemporalTenancyAdapter` (real,
+`temporalio`-dependent) and `NullTemporalTenancyAdapter` (no dependency)
+from one module with a module-level `temporalio` import — so importing
+*either* class pulls in the dependency regardless of which one is
+selected by `{{if .Temporal}}`. **Fix:** split into two files so the
+null adapter's module has no `temporalio` import at all, and guard the
+`AsyncEngine`/`init_models` import in `application.py`'s `_lifespan` the
+same way its call site is already guarded, not just the call site alone.
+
+**15.4 — `add-entity`'s composition-root regeneration must render a
+freshly-added entity from its scaffold template, not from a template
+directory named after the entity.** A newly added entity has no
+`templates/entities/<name>/` directory — only `templates/entities/_scaffold/`
+does. Regeneration must check whether an entity-named template directory
+exists and fall back to `_scaffold` when it does not, and every
+framework's `_scaffold` must itself carry the composition fragments
+(`di-import`/`di-provide` or that framework's equivalent) that make a
+freshly-scaffolded entity's registration actually appear in the
+regenerated composition root — without this, §14.6's headline capability
+has no working entity to demonstrate it on.
+
+This amendment does not change §13 or §14's mechanism; it is the same
+"classify by real import, never by convenience or historical location"
+principle, applied one layer further than §14 reached. It also resolves
+an internal contradiction the previous revision introduced: §14.3's
+"no declarative gate" preference is superseded by 15.1 and by §14's own
+`EntityRequirements` implementation for `team` — an enforced compatibility
+constraint is the correct answer whenever the coupling is a genuine,
+unavoidable feature of a concrete implementation (Authentik as the
+identity/group backend, Postgres as the tenant registry, OpenBao as the
+secret namespace), not a bug to be abstracted away.
