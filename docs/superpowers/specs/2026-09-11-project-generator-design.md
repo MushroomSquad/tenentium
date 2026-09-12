@@ -235,3 +235,94 @@ change — never a runtime failure during generation.
 - Exact fragment-file format (YAML vs TOML vs a small custom DSL) for
   `fragment.deps`/`fragment.compose`/`fragment.env` — to be settled in
   the implementation plan, not this spec.
+
+## 13. Amendment (2026-09-12, post critic/architect review of the plan)
+
+A planning-stage review (`oh-my-claudecode:critic` + `oh-my-claudecode:architect`
+against `docs/superpowers/plans/2026-09-11-project-generator.md`) found that
+§7's two-file-kind model (axis-owned / fragment-assembled) is incomplete: it
+has no representation for **composition-root files** — files that must
+aggregate a contribution from every active axis and every active entity,
+not just splice independent text fragments. In the current `src/` tree these
+are `src/shared/di/providers.py` (imports a Provider class from every axis:
+db, auth, secrets, temporal, tenancy, and every entity), `src/shared/web/routes/router.py`
+(includes every entity's router), and `src/shared/web/exception_handling/exception_map.py`
+(maps every axis's exception classes to HTTP statuses). Treating these as
+ordinary axis-owned files (as an earlier plan draft did) breaks every
+non-default axis combination with an unrunnable, syntactically-valid
+generated project — a failure mode the golden-diff/`Generate()==nil` test
+strategy cannot detect.
+
+**Third file kind: composition-root files.** A composition-root file lives
+under a **framework** axis (`templates/framework/<fw>/composition/<file>.tmpl`,
+e.g. `providers.py.tmpl`, `router.py.tmpl` for FastAPI; `urls.py.tmpl`,
+`settings.py.tmpl`'s `INSTALLED_APPS` block for Django) and contains one or
+more `{{INSERT:<marker>}}` points, exactly like a shared file — the
+difference is *who may contribute to its markers*. Any axis value or entity
+that needs representation in a given framework's composition root supplies
+a **composition fragment** at
+`templates/<axis>/<value>/framework/<fw>/fragment.<marker>.tmpl` (for
+kernel axes: db, auth, secrets, temporal, tenancy) or, for entities, inside
+the entity's own framework-specific inbound tree
+(`templates/framework/<fw>/entity-inbound/<entity>/fragment.<marker>.tmpl`).
+This makes DI wiring, router/URL registration, and exception-map entries
+framework-*and*-axis-scoped instead of copy-pasted into one hand-maintained
+file — a `--secrets none` project's `providers.py` simply has no
+`OpenBaoProvider` contribution to insert, because `secrets/none` supplies
+none.
+
+Composition fragments are collected the same way shared-file fragments are
+(§7 step 3), except keyed by `(framework, marker)` instead of just
+`marker`, and assembled against `templates/framework/<fw>/composition/*`
+instead of the universal `BaseTemplateFiles`. An unrecognized fragment
+marker name is a **build-time error** (a typo'd marker must fail loudly,
+not silently vanish) — this is also the correct, narrower reading of §7's
+"fragment insertion-point collision is a build-time error": the error case
+is an *unknown or duplicate-owner* marker, not two fragments legitimately
+appending to the same open marker (`deps`, `di-provide`, etc. are
+explicitly multi-contributor markers; a hypothetical single-owner marker
+would need its own enforcement, but none is currently needed).
+
+**Core axis.** `src/shared/exceptions.py` (generic exception base classes),
+`src/shared/enums.py`, and package `__init__.py` files are **not**
+tenancy-specific — they are referenced by the framework's own exception
+handling and by every entity scaffold regardless of `tenancy`. These move
+to a new, always-active `core` axis (`templates/core/default/`), not into
+`tenancy/on`. `shared_kernel/value_object.py` (`TenantContext`) and
+`shared_kernel/policies.py` (RBAC ordering) remain tenancy-specific and
+stay in `tenancy/on`; only `shared_kernel/exceptions.py`'s `DomainError`
+base moves to `core`, since it is imported by the framework-agnostic
+entity scaffold regardless of tenancy.
+
+**Layout applies to entities, not to kernel axes.** The feature-first /
+layer-first choice (§7 step 4) relocates *entity* bounded contexts (`team`,
+and anything added via `add-entity`) — it does not relocate `tenancy`,
+`auth`, `secrets`, `db`, or `core`, whose paths are fixed regardless of
+layout. Because Python import statements are literal text, an entity's own
+files (framework-agnostic layer and framework-specific inbound layer)
+that import from the entity's *other* layers must render those import
+paths through a `modpath` template function bound to the active
+`layout.PathResolver`, rather than hardcoding
+`from src.team.application....`. `modpath(entity, layer, dotted_module)`
+returns the correct dotted Python import path for the current layout —
+available wherever entity/composition-fragment templates are executed.
+**Layout compatibility is per-framework**: Django cannot express
+`layer-first` without an app-per-layer story it doesn't have, so
+`internal/compat.FrameworkInfo` gains `ValidLayouts`, filtered by the
+wizard exactly like `ValidDBs`. Django starts with `ValidLayouts:
+["feature-first"]` only; other frameworks support both.
+
+**Everything else this review found is a plan-level defect, not a
+design gap**, and is fixed directly in the revised implementation plan
+without a spec change: `go:embed`/test-FS path conventions, running
+`text/template` over assembled file content and over rendered file paths
+(fixes the literal `{{.ProjectName}}` bug and Django's `{{.ProjectName}}`
+directory), atomic-rename using a temp directory on the same filesystem as
+the target (fixes `EXDEV`), a symmetric golden-file diff, a real Python
+import/boot smoke test (not just "no error" and not swallowed by `|| true`)
+run as part of the normal test suite rather than only in CI, restoring
+`add-entity`'s skip-if-exists/`--force`/identifier-validation/`--use-case`
+behavior from today's `generator/new_context.py` (dropping these was a
+regression, not a simplification), and completing the Phase-3 port
+inventory (`src/shared/temporal/`, `src/shared/enums.py`,
+`src/shared/exceptions.py` were missed by the first plan draft).
