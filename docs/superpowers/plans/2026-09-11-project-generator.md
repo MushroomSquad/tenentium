@@ -1,4 +1,4 @@
-# Project Generator Implementation Plan (Rev 3 — post second critic/architect review)
+# Project Generator Implementation Plan (Rev 4 — post third and fourth critic/architect review rounds)
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -28,9 +28,37 @@ edits — spec §14.6).
 
 **Tech Stack:** Go 1.22+, `text/template`, `embed`, `github.com/AlecAivazis/survey/v2`, `gopkg.in/yaml.v3`. Generated projects remain Python (FastAPI/Django/Flask/Litestar/Robyn).
 
-**Spec:** `docs/superpowers/specs/2026-09-11-project-generator-design.md` (§13 and §14 are both load-bearing for this revision).
+**Spec:** `docs/superpowers/specs/2026-09-11-project-generator-design.md` (§13, §14, and §15 are all load-bearing for this revision).
 
-## Revision Note
+## Revision Note (Rev 4, current)
+
+A third review round (after Rev 3 introduced protocol-keyed fragments,
+spec §14) confirmed the protocol mechanism itself is sound and should not
+be reopened, but found one more layer of "axis assumes another axis is
+active": `framework/fastapi`'s ordinary content hard-imported `tenancy`
+(`bootstrap.py`, and `application.py`'s unguarded `AsyncEngine`/
+`provision_tenant_zero` imports), `tenancy/on`'s ordinary content
+hard-imported `temporalio` regardless of the `Temporal` flag, and
+`add-entity` was found completely non-functional — it looked for a
+template directory named after the newly-added entity, which never
+exists (spec §15, Tasks 18/21/23/27 below). A fourth review round, after
+those fixes landed, found the enforcement was one-directional (`tenancy
+⇒ auth=authentik/db=sqlalchemy-*/secrets=openbao` was enforced, but not
+the reverse — `auth=authentik` and `secrets=openbao` are themselves
+tenant-scoped in their own ordinary content, verified by reading
+`src/secrets/**`/`src/shared/auth/**` directly), plus several smaller
+inconsistencies (a destructive `git mv`+`git rm` sequence for
+`bootstrap.py`, a stale 3-argument `ValidateEntities` call in
+`wizard.AddEntity`, and the interactive wizard asking `tenancy` before
+`framework` so an ineligible combination was still asked-then-rejected
+rather than unselectable, per spec §10). `ValidateTenancyConsistency` is
+now a true biconditional, the wizard asks `framework` first and
+conditions the `tenancy` question on it, `bootstrap.py`'s move is
+non-destructive, and the `AddEntity` call site is fixed. Both review
+rounds agreed the remaining risk is narrow enough that no fifth review
+round is needed — see spec §16 for the biconditional's rationale.
+
+## Prior Revision Note (Rev 2 → Rev 3)
 
 Rev 2 fixed Rev 1's core defect (composition-root files moved verbatim)
 but its own implementation of the fix was reviewed a second time and found
@@ -524,13 +552,25 @@ func Validate(framework, db, layout string) error {
 	return nil
 }
 
-// ValidateTenancyConsistency enforces spec §15.1: tenancy=true is not an
-// independently swappable axis in this codebase — TenantProvisioner's
+// ValidateTenancyConsistency enforces spec §15.1/§16: tenancy=true is not
+// an independently swappable axis in this codebase — TenantProvisioner's
 // outbound adapters ARE Authentik (identity groups), a sqlalchemy-backed
-// tenant registry, and OpenBao (tenant secret namespace). temporal stays
-// genuinely independent (NullTemporalTenancyAdapter is real optionality).
+// tenant registry, and OpenBao (tenant secret namespace). The relationship
+// is a true biconditional, not one-directional: auth=authentik and
+// secrets=openbao are THEMSELVES tenant-scoped in their own ordinary
+// content (verified by reading the live src/secrets/**, src/shared/auth/**
+// — both import TenantContext/TenantRolePolicy directly), so selecting
+// either without tenancy=true is equally broken as the reverse. temporal
+// stays genuinely independent (NullTemporalTenancyAdapter is real
+// optionality) and is not part of this constraint.
 func ValidateTenancyConsistency(tenancy bool, db, authAdapter, secretsAdapter string) error {
 	if !tenancy {
+		if authAdapter == "authentik" {
+			return fmt.Errorf("auth=authentik requires tenancy=true in this revision")
+		}
+		if secretsAdapter == "openbao" {
+			return fmt.Errorf("secrets=openbao requires tenancy=true in this revision")
+		}
 		return nil
 	}
 	if authAdapter != "authentik" {
@@ -559,9 +599,18 @@ func contains(xs []string, x string) bool {
 
 ```go
 // internal/compat/compat_test.go (append)
-func TestValidateTenancyConsistency_TenancyOffAllowsAnything(t *testing.T) {
+func TestValidateTenancyConsistency_TenancyOffAllowsSelfHostedAndNone(t *testing.T) {
 	if err := ValidateTenancyConsistency(false, "none", "self-hosted", "none"); err != nil {
 		t.Fatalf("expected no error when tenancy=false, got %v", err)
+	}
+}
+
+func TestValidateTenancyConsistency_TenancyOffRejectsAuthentikOrOpenbao(t *testing.T) {
+	if err := ValidateTenancyConsistency(false, "sqlalchemy-postgres", "authentik", "none"); err == nil {
+		t.Fatalf("expected error: auth=authentik requires tenancy=true")
+	}
+	if err := ValidateTenancyConsistency(false, "sqlalchemy-postgres", "self-hosted", "openbao"); err == nil {
+		t.Fatalf("expected error: secrets=openbao requires tenancy=true")
 	}
 }
 
@@ -2387,28 +2436,37 @@ func TestRunInteractive_MultitenantFastAPI(t *testing.T) {
 	}
 }
 
-func TestRunInteractive_NonTenantAsksFullDBAndAuthChoice(t *testing.T) {
+func TestRunInteractive_DjangoNeverAsksTenancy(t *testing.T) {
+	// django's ValidDBs contain no sqlalchemy-* option, so it can never be
+	// multitenant in this revision — the tenancy question must not even be
+	// asked (spec §10), and auth/secrets are locked to self-hosted/none.
 	p := &scriptedPrompter{
 		texts:   []string{"acme", "./acme"},
-		bools:   []bool{false, false},
-		strings: []string{"django", "django-orm-postgres", "self-hosted", "none", "feature-first"},
+		bools:   []bool{false}, // temporal only — no tenancy bool consumed
+		strings: []string{"django", "django-orm-postgres", "feature-first"},
 	}
 	bc, _, err := RunInteractive(p)
 	if err != nil {
 		t.Fatalf("RunInteractive error: %v", err)
 	}
+	if bc.Tenancy {
+		t.Errorf("django should never be tenant, got Tenancy=true")
+	}
 	if bc.DB != "django-orm-postgres" || bc.Layout != "feature-first" {
 		t.Errorf("unexpected BuildContext: %+v", bc)
+	}
+	if bc.AuthAdapter != "self-hosted" || bc.SecretsAdapter != "none" {
+		t.Errorf("expected locked self-hosted/none, got %+v", bc)
 	}
 }
 
 func TestRunInteractive_TeamQuestionSuppressedWhenIneligible(t *testing.T) {
-	// tenancy=false means team can never be selected — the question must not
-	// even be asked (spec §10), not asked-then-rejected.
+	// fastapi supports tenancy, but the user answers "no" — team must not
+	// even be asked about (spec §10), not asked-then-rejected.
 	p := &scriptedPrompter{
 		texts:   []string{"acme", "./acme"},
-		bools:   []bool{false, false}, // tenancy, temporal — no third bool for "include team"
-		strings: []string{"fastapi", "sqlalchemy-postgres", "self-hosted", "none", "feature-first"},
+		bools:   []bool{false, false}, // tenancy=false, temporal=false — no third bool for "include team"
+		strings: []string{"fastapi", "sqlalchemy-postgres", "feature-first"},
 	}
 	bc, _, err := RunInteractive(p)
 	if err != nil {
@@ -2416,6 +2474,9 @@ func TestRunInteractive_TeamQuestionSuppressedWhenIneligible(t *testing.T) {
 	}
 	if len(bc.Entities) != 0 {
 		t.Errorf("Entities = %v, want none (team is tenancy-only)", bc.Entities)
+	}
+	if bc.AuthAdapter != "self-hosted" || bc.SecretsAdapter != "none" {
+		t.Errorf("expected locked self-hosted/none, got %+v", bc)
 	}
 }
 
@@ -2464,11 +2525,12 @@ func RunInteractive(p Prompter) (engine.BuildContext, string, error) {
 		return engine.BuildContext{}, "", err
 	}
 
-	tenancy, err := p.AskBool("Is this project multitenant?")
-	if err != nil {
-		return engine.BuildContext{}, "", err
-	}
-
+	// Ask framework BEFORE tenancy: whether multitenancy can even be
+	// offered depends on the framework's valid DBs containing a
+	// sqlalchemy-* option (spec §10 — an ineligible question must never
+	// be asked, not asked then rejected; asking tenancy first and
+	// discovering django/robyn/mongodb-only choices can't honor it was
+	// the exact bug the fourth review round found).
 	frameworkOptions := make([]string, 0, len(compat.Frameworks))
 	for name := range compat.Frameworks {
 		frameworkOptions = append(frameworkOptions, name)
@@ -2479,26 +2541,34 @@ func RunInteractive(p Prompter) (engine.BuildContext, string, error) {
 		return engine.BuildContext{}, "", err
 	}
 
+	validDBs, _ := compat.ValidDBsFor(framework)
+	frameworkSupportsTenancy := contains(validDBs, "sqlalchemy-postgres") || contains(validDBs, "sqlalchemy-mysql")
+
+	var tenancy bool
+	if frameworkSupportsTenancy {
+		tenancy, err = p.AskBool("Is this project multitenant?")
+		if err != nil {
+			return engine.BuildContext{}, "", err
+		}
+	}
+
 	var db, auth, secrets string
 	if tenancy {
-		// spec §15.1: tenancy=true is a fixed combination, not three
+		// spec §15.1/§16: tenancy=true is a fixed combination, not three
 		// independent choices — do not even ask, so an invalid combination
 		// is unselectable rather than rejected after the fact.
 		db, auth, secrets = "sqlalchemy-postgres", "authentik", "openbao"
 	} else {
-		validDBs, _ := compat.ValidDBsFor(framework)
 		db, err = p.AskString("Database/ORM", validDBs)
 		if err != nil {
 			return engine.BuildContext{}, "", err
 		}
-		auth, err = p.AskString("Auth adapter", []string{"self-hosted", "authentik"})
-		if err != nil {
-			return engine.BuildContext{}, "", err
-		}
-		secrets, err = p.AskString("Secrets adapter", []string{"none", "openbao"})
-		if err != nil {
-			return engine.BuildContext{}, "", err
-		}
+		// auth=authentik and secrets=openbao both require tenancy=true
+		// (the biconditional half of ValidateTenancyConsistency) — with
+		// tenancy=false neither is offered, so there is nothing left to
+		// ask; a future auth/secrets adapter with no tenancy dependency
+		// would reopen these as real choices.
+		auth, secrets = "self-hosted", "none"
 	}
 
 	temporal, err := p.AskBool("Enable Temporal?")
@@ -2526,11 +2596,25 @@ func RunInteractive(p Prompter) (engine.BuildContext, string, error) {
 		}
 	}
 
-	return engine.BuildContext{
+	bc := engine.BuildContext{
 		ProjectName: projectName, Framework: framework, DB: db, Tenancy: tenancy,
 		Layout: layoutChoice, AuthAdapter: auth, SecretsAdapter: secrets, Temporal: temporal,
 		Entities: entities,
-	}, target, nil
+	}
+	// Defense-in-depth: the question flow above is constructed so none of
+	// these should ever fail, but assert it rather than assume it — a
+	// future edit to the suppression logic above should fail a test, not
+	// silently regress to asking-then-rejecting.
+	if err := compat.Validate(bc.Framework, bc.DB, bc.Layout); err != nil {
+		return engine.BuildContext{}, "", err
+	}
+	if err := compat.ValidateTenancyConsistency(bc.Tenancy, bc.DB, bc.AuthAdapter, bc.SecretsAdapter); err != nil {
+		return engine.BuildContext{}, "", err
+	}
+	if err := compat.ValidateEntities(bc.Entities, bc.Tenancy, bc.AuthAdapter, bc.Framework); err != nil {
+		return engine.BuildContext{}, "", err
+	}
+	return bc, target, nil
 }
 ```
 
@@ -3023,18 +3107,20 @@ git commit -m "Add core axis: exceptions/enums moved verbatim, new AuthContext s
 - [ ] **Step 1: Move the non-composition bootstrap files — EXCEPT `bootstrap.py`, which is tenancy-specific despite living under `shared/web/` in the source tree (spec §15.2) and moves in Task 21 instead**
 
 ```bash
-mkdir -p templates/framework/fastapi/src/shared/di
-git mv src/shared/web templates/framework/fastapi/src/shared/web
-git rm templates/framework/fastapi/src/shared/web/bootstrap.py  # undo the wholesale move for this one file
-# (the actual sequencing an executor should use: git mv src/shared/web/bootstrap.py
-# to a holding spot, or simply exclude it from the directory move above and mv it
-# separately — either way, bootstrap.py must NOT end up under
-# templates/framework/fastapi/; it is moved to
-# templates/tenancy/on/protocol/fastapi-router/src/shared/web/bootstrap.py in Task 21 Step 2.)
+mkdir -p templates/framework/fastapi/src/shared/web templates/framework/fastapi/src/shared/di
+for p in src/shared/web/*; do
+  [ "$(basename "$p")" = "bootstrap.py" ] && continue  # stays at its source path for Task 21 Step 2
+  git mv "$p" "templates/framework/fastapi/src/shared/web/$(basename "$p")"
+done
 git mv src/shared/logging templates/framework/fastapi/src/shared/logging
 git mv src/shared/di/app_root_provider.py templates/framework/fastapi/src/shared/di/app_root_provider.py
 find templates/framework/fastapi/src -type f -name '*.py' -exec bash -c 'git mv "$1" "$1.tmpl"' _ {} \;
 ```
+
+(Per-child moves, not `git mv src/shared/web templates/.../web` followed
+by a `git rm` — the directory-then-remove sequence a previous revision
+used actually deletes `bootstrap.py`'s content instead of leaving it at
+its original path for Task 21 to pick up.)
 
 (Read `src/shared/web/bootstrap.py` before moving anything, in this
 task, to confirm it is the only file in `shared/web/` that imports
@@ -3276,6 +3362,38 @@ mkdir -p templates/db/sqlalchemy-postgres/src/shared
 git mv src/shared/db templates/db/sqlalchemy-postgres/src/shared/db
 find templates/db/sqlalchemy-postgres/src/shared/db -type f -name '*.py' -exec bash -c 'git mv "$1" "$1.tmpl"' _ {} \;
 ```
+
+- [ ] **Step 1a: Guard `init_models`'s tenancy-specific model import (spec §15.2/§16 — an import inside a function body is exactly as much a coupling as a module-level one, and this one is invisible to a pure `import src.shared.web.main` smoke check since it never executes at import time)**
+
+Read `templates/db/sqlalchemy-postgres/src/shared/db/init_db.py.tmpl` —
+`init_models(engine)` imports `TenantModel` from
+`src.tenancy.infrastructure.adapters.outbound.postgres.models` inside its
+own body, purely to register it with SQLAlchemy's metadata before
+`create_all`. Guard it:
+
+```python
+async def init_models(engine: AsyncEngine) -> None:
+{{if .Tenancy}}
+    from src.tenancy.infrastructure.adapters.outbound.postgres.models import (  # noqa: F401
+        TenantModel,
+    )
+{{end}}
+    ...
+```
+
+Without this guard, `--db sqlalchemy-postgres --tenancy=false` (exactly
+the `fastapi-nontenant-layer-first` golden fixture, Task 26) generates a
+project that imports and lints cleanly but raises `ModuleNotFoundError`
+the moment `_lifespan` actually calls `init_models` at real startup —
+undetectable by golden diff or by an import-only smoke check. Extend
+Task 25's smoke test to actually invoke the app's lifespan (e.g. via
+`asyncio.run` over `_lifespan(app).__aenter__()` in a small script, or an
+`httpx` test client request against the health-check route) rather than
+only importing the module, specifically to catch this class of defect;
+add a render-time text assertion in `internal/engine/pipeline_test.go` as
+a cheaper first line of defense: generate with
+`DB: "sqlalchemy-postgres", Tenancy: false` and assert the rendered
+`init_db.py` does not contain the substring `TenantModel`.
 
 - [ ] **Step 2: Write fragments**
 
@@ -4591,7 +4709,7 @@ func AddEntity(templatesFS fs.FS, projectDir, entityName string, opts AddEntityO
 	}
 
 	newEntities := append(append([]string{}, m.Entities...), entityName)
-	if err := compat.ValidateEntities(newEntities, m.Tenancy, m.AuthAdapter); err != nil {
+	if err := compat.ValidateEntities(newEntities, m.Tenancy, m.AuthAdapter, m.Framework); err != nil {
 		return err
 	}
 

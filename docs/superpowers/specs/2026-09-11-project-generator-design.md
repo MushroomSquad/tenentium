@@ -537,3 +537,19 @@ constraint is the correct answer whenever the coupling is a genuine,
 unavoidable feature of a concrete implementation (Authentik as the
 identity/group backend, Postgres as the tenant registry, OpenBao as the
 secret namespace), not a bug to be abstracted away.
+
+## 16. Fourth Amendment (2026-09-13, post fourth-round review): the tenancy constraint is a biconditional
+
+A fourth review round found §15.1's enforcement one-directional:
+`tenancy=true ⇒ auth=authentik ∧ db=sqlalchemy-* ∧ secrets=openbao` was
+enforced, but not the reverse. Reading the live code confirms the
+reverse is equally required: `src/secrets/domain/policies.py` inherits
+from `TenantRolePolicy`, every `src/secrets/application/*/dto.py`
+imports `TenantContext`, and `src/shared/auth/http/dependencies.py`
+does too — `auth=authentik` and `secrets=openbao` are themselves
+tenant-scoped in their own ordinary content, not merely tenancy's
+dependencies. `compat.ValidateTenancyConsistency` is therefore a true
+biconditional: `tenancy=false` now also rejects `auth=authentik` and
+`secrets=openbao`, not just the reverse. `temporal` is unaffected — it
+remains the one genuinely independent axis in this combination, per
+`NullTemporalTenancyAdapter`'s real optionality.
