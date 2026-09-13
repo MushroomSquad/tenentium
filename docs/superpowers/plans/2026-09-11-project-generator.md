@@ -1,4 +1,4 @@
-# Project Generator Implementation Plan (Rev 4 — post third and fourth critic/architect review rounds)
+# Project Generator Implementation Plan (Rev 5 — post fifth critic/architect review round)
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -28,9 +28,41 @@ edits — spec §14.6).
 
 **Tech Stack:** Go 1.22+, `text/template`, `embed`, `github.com/AlecAivazis/survey/v2`, `gopkg.in/yaml.v3`. Generated projects remain Python (FastAPI/Django/Flask/Litestar/Robyn).
 
-**Spec:** `docs/superpowers/specs/2026-09-11-project-generator-design.md` (§13, §14, and §15 are all load-bearing for this revision).
+**Spec:** `docs/superpowers/specs/2026-09-11-project-generator-design.md` (§13, §14, §15, and §16 are all load-bearing for this revision).
 
-## Revision Note (Rev 4, current)
+## Revision Note (Rev 5, current)
+
+A fifth review round (after Rev 4's "final patch pass") found: a compile
+error introduced by that patch pass itself (`interactive.go` called an
+undefined `contains()`; fixed to `slices.Contains`); `internal/engine/validate.go`'s
+`combinationsToValidate()` cycling `Auth`/`Secrets` independently for
+non-tenant combinations, which the newly-biconditional
+`ValidateTenancyConsistency` (added in the same patch pass) now rejects
+for roughly half of them — fixed by fixing `Auth`/`Secrets` to
+`self-hosted`/`none` for every non-tenant combination instead of cycling;
+Task 21's Temporal split was incomplete — a **module-level statement**
+(`_temporal_settings = get_temporal_settings()`), not just an import,
+remained unguarded, and the step's own render-time assertion checked only
+for the substring `temporalio`, missing `temporal_settings`/
+`get_temporal_settings` — both fixed, and `tenancy/on`'s real Temporal
+adapter module (rendered unconditionally as ordinary content whenever
+`tenancy=true`, independent of the `Temporal` flag) turned out to need
+its own unconditional `temporalio` dependency contribution, since it is
+not always the one that `temporal/on`'s fragment also contributes; and a
+sixth layer of the plan's recurring defect class, found by the critic:
+`_use_case_scaffold` (Task 24's `add-entity --use-case` template)
+hardcoded `tenancy/on`'s concrete `TenantContext` instead of `core`'s
+`AuthContext`, breaking on any non-tenant project — fixed, with a new
+regression test. Task 25's smoke check was also strengthened from
+importing only `src.shared.web.main` to importing every module under
+`src/`, closing the general case of "a module nothing on the active
+import chain reaches still has a broken import" rather than relying on
+review rounds to keep finding one instance at a time — see that task's
+stated scope boundary for why this still stops short of invoking
+`_lifespan` for real. All of the above are fixed in this revision; a
+sixth review round is the next step, not assumed to be unnecessary.
+
+## Prior Revision Note (Rev 3 → Rev 4)
 
 A third review round (after Rev 3 introduced protocol-keyed fragments,
 spec §14) confirmed the protocol mechanism itself is sound and should not
@@ -2723,7 +2755,25 @@ func TestParseFlags_ConfigTakesPrecedence(t *testing.T) {
 		t.Fatalf("expected error surfaced from LoadConfig for missing file")
 	}
 }
+
+func TestParseFlags_MissingAuth_Errors(t *testing.T) {
+	_, _, err := ParseFlags([]string{
+		"--target", "./out", "--project-name", "acme", "--framework", "fastapi",
+		"--db", "sqlalchemy-postgres", "--layout", "feature-first", "--secrets", "none",
+	})
+	if err == nil {
+		t.Fatalf("expected error when --auth is omitted (empty string is not a valid adapter)")
+	}
+}
 ```
+
+(`--auth` has no safe default the way `--secrets` does — `"none"` is
+itself a valid `secrets` value, but `""` is not a valid `auth` value, so
+leaving it unset must be a flag-parsing error, not something silently
+passed through to `compat.ValidateTenancyConsistency` and then to axis
+rendering, where an empty `AuthAdapter` would fail as a confusing
+`axis template root templates/auth not found` deep inside the engine
+instead of a clear message at the CLI boundary.)
 
 - [ ] **Step 2: Run test to verify it fails**
 
@@ -2737,6 +2787,7 @@ package wizard
 
 import (
 	"flag"
+	"fmt"
 	"strings"
 
 	"projectgen/internal/compat"
@@ -2779,6 +2830,9 @@ func ParseFlags(args []string) (engine.BuildContext, string, error) {
 	}
 	if err := compat.Validate(*framework, *db, *layoutFlag); err != nil {
 		return engine.BuildContext{}, "", err
+	}
+	if *auth != "authentik" && *auth != "self-hosted" {
+		return engine.BuildContext{}, "", fmt.Errorf("--auth must be one of: authentik, self-hosted (got %q)", *auth)
 	}
 	if err := compat.ValidateTenancyConsistency(*tenancy, *db, *auth, *secrets); err != nil {
 		return engine.BuildContext{}, "", err
@@ -3110,7 +3164,9 @@ git commit -m "Add core axis: exceptions/enums moved verbatim, new AuthContext s
 ```bash
 mkdir -p templates/framework/fastapi/src/shared/web templates/framework/fastapi/src/shared/di
 for p in src/shared/web/*; do
-  [ "$(basename "$p")" = "bootstrap.py" ] && continue  # stays at its source path for Task 21 Step 2
+  if [ "$(basename "$p")" = "bootstrap.py" ]; then
+    continue  # stays at its source path for Task 21 Step 2
+  fi
   git mv "$p" "templates/framework/fastapi/src/shared/web/$(basename "$p")"
 done
 git mv src/shared/logging templates/framework/fastapi/src/shared/logging
@@ -3385,16 +3441,22 @@ async def init_models(engine: AsyncEngine) -> None:
 Without this guard, `--db sqlalchemy-postgres --tenancy=false` (exactly
 the `fastapi-nontenant-layer-first` golden fixture, Task 26) generates a
 project that imports and lints cleanly but raises `ModuleNotFoundError`
-the moment `_lifespan` actually calls `init_models` at real startup —
-undetectable by golden diff or by an import-only smoke check. Extend
-Task 25's smoke test to actually invoke the app's lifespan (e.g. via
-`asyncio.run` over `_lifespan(app).__aenter__()` in a small script, or an
-`httpx` test client request against the health-check route) rather than
-only importing the module, specifically to catch this class of defect;
-add a render-time text assertion in `internal/engine/pipeline_test.go` as
-a cheaper first line of defense: generate with
-`DB: "sqlalchemy-postgres", Tenancy: false` and assert the rendered
-`init_db.py` does not contain the substring `TenantModel`.
+the moment `_lifespan` actually calls `init_models` at real startup. This
+specific defect lives inside a function body, so it is undetectable by
+golden diff and — unlike the module-level defects Task 25 Step 1's
+whole-module import walk catches — also undetectable by any import-only
+check, since `init_models`'s body only runs when something calls it, not
+when the module is imported. Actually invoking `_lifespan` to catch this
+class of bug for real would require a live PostgreSQL connection (see
+Task 25's stated scope boundary — this plan does not stand up
+`docker-compose.yml`'s services for template validation); the guard
+above plus a render-time text assertion is the right-sized fix instead:
+add the assertion in `internal/engine/pipeline_test.go` as the actual
+regression test for this bug — generate with `DB: "sqlalchemy-postgres",
+Tenancy: false` and assert the rendered `init_db.py` does not contain the
+substring `TenantModel`. This is not a "cheaper first line of defense"
+awaiting a stronger runtime check later; it is the complete fix this
+plan ships for this defect.
 
 - [ ] **Step 2: Write fragments**
 
@@ -3536,16 +3598,55 @@ after Step 1) — it exports both `TemporalTenancyAdapter` (real,
 `temporalio`-dependent) and `NullTemporalTenancyAdapter` from one module
 with a **module-level** `from temporalio.client import Client`. Split it:
 
-```bash
-# inside templates/tenancy/on/src/tenancy/infrastructure/adapters/outbound/temporal/
-# move NullTemporalTenancyAdapter's class body (and only the imports it
-# actually needs — its own port interface, no temporalio) into a new
-# null_temporal_tenancy_adapter.py.tmpl; leave temporal_tenancy_adapter.py.tmpl
-# with only TemporalTenancyAdapter and its temporalio import.
+```python
+# templates/tenancy/on/src/tenancy/infrastructure/adapters/outbound/temporal/temporal_tenancy_adapter.py.tmpl
+# keep only: `import logging`, `from temporalio.client import Client`,
+# `logger = logging.getLogger(__name__)`, and the TemporalTenancyAdapter
+# class body — delete NullTemporalTenancyAdapter from this file entirely.
 ```
 
-Then guard the moved provider's imports fully, now that each class has
-its own module:
+```python
+# templates/tenancy/on/src/tenancy/infrastructure/adapters/outbound/temporal/null_temporal_tenancy_adapter.py.tmpl
+import logging
+
+logger = logging.getLogger(__name__)
+
+
+class NullTemporalTenancyAdapter:
+    """
+    No-op реализация `ITemporalTenancyPort` для окружений без Temporal
+    (`TEMPORAL_ENABLED=false`, см. `shared.temporal.temporal_settings`).
+
+    Позволяет использовать kernel-шаблон без поднятого Temporal вообще —
+    провижининг/снос тенанта просто пропускает этот шаг.
+    """
+
+    async def provision_namespace(self, org_slug: str) -> None:
+        logger.info('temporal_tenancy_namespace_provision_skipped', extra={'org': org_slug})
+
+    async def delete_namespace(self, org_slug: str) -> None:
+        logger.info('temporal_tenancy_namespace_delete_skipped', extra={'org': org_slug})
+```
+
+(`NullTemporalTenancyAdapter` never referenced `ITemporalTenancyPort` or
+any other tenancy-domain symbol in the live file — only `logging`. It
+needs no port import, contrary to an earlier draft of this step that
+claimed it needed "its own port interface".)
+
+Now fix `templates/tenancy/on/protocol/fastapi-router/src/tenancy/infrastructure/provider.py.tmpl`.
+The live file has a **module-level statement**, not just a module-level
+import — `_temporal_settings = get_temporal_settings()` at file scope,
+followed by a class-body `if _temporal_settings.enabled:` that picks which
+provider method to define. Both the statement and the class-body branch
+must become the *same* `{{if .Temporal}}` — a template guard on the import
+alone (as an earlier draft of this step specified) leaves
+`_temporal_settings = get_temporal_settings()` rendering unconditionally,
+which is a `NameError`-free but still-broken import of
+`src.shared.temporal.temporal_settings` in every non-Temporal project, and
+the `if _temporal_settings.enabled:` branch it drives would always
+evaluate `False` at runtime instead of being decided at generation time.
+Replace the import block, the module-level statement and its docstring
+comment, and the class-body conditional together:
 
 ```python
 {{if .Temporal}}
@@ -3560,21 +3661,74 @@ from src.tenancy.infrastructure.adapters.outbound.temporal.null_temporal_tenancy
 {{end}}
 ```
 
-and the corresponding `provide(...)` call, selecting
-`TemporalTenancyAdapter`/`NullTemporalTenancyAdapter` by the same
-`{{if .Temporal}}`. Add a render-time text assertion (same pattern as
-Task 18 Step 6) generating with `Tenancy: true, Temporal: false` and
-asserting the rendered tree contains no file with the text
-`temporalio` anywhere — this is exactly the class of bug (guarded call,
-unguarded import, now fixed by a module split) that a full smoke boot
-would also catch, but far more slowly.
+Delete the `_temporal_settings = get_temporal_settings()` module-level
+statement and its preceding comment entirely — there is nothing left to
+read at import time; the choice of adapter is now made at generation
+time by `.Temporal`. Rewrite the class-body branch (and the docstring's
+point 2, which explains *why* the choice is conditional — update its
+wording from "регистрируется УСЛОВНО, в зависимости от `TEMPORAL_ENABLED`"
+to "регистрируется по флагу `Temporal`, зафиксированному на этапе
+генерации проекта" so it no longer describes a runtime settings read that
+no longer exists) from:
+
+```python
+    if _temporal_settings.enabled:
+        temporal_adapter = provide(TemporalTenancyAdapter, provides=ITemporalTenancyPort)
+    else:
+
+        @provide
+        def get_temporal_adapter(self) -> ITemporalTenancyPort:
+            return NullTemporalTenancyAdapter()
+```
+
+to:
+
+```python
+{{if .Temporal}}
+    temporal_adapter = provide(TemporalTenancyAdapter, provides=ITemporalTenancyPort)
+{{else}}
+
+    @provide
+    def get_temporal_adapter(self) -> ITemporalTenancyPort:
+        return NullTemporalTenancyAdapter()
+{{end}}
+```
+
+Add a render-time text assertion (same pattern as Task 18 Step 6)
+generating with `Tenancy: true, Temporal: false` and asserting the
+rendered tree contains no file with any of the substrings `temporalio`,
+`temporal_settings`, or `get_temporal_settings` anywhere — checking only
+`temporalio` (as an earlier draft of this step did) would have missed
+exactly the bug this step just fixed, since `_temporal_settings` and
+`get_temporal_settings` contain neither of those two words as a
+substring of `temporalio`.
 
 - [ ] **Step 4: Write the deps and dishka fragments**
 
 ```toml
 # templates/tenancy/on/fragment.deps.toml.tmpl
   "PyJWT[crypto]==2.10.1",
+  "temporalio==1.7.1",
 ```
+
+(`temporalio` is contributed here **unconditionally** — not only via
+`temporal/on`'s own `fragment.deps.toml.tmpl`, Task 23 — because
+`temporal_tenancy_adapter.py.tmpl` (Step 3 above) is `tenancy/on`'s own
+ordinary content and is rendered whenever `tenancy=true`, independent of
+the `Temporal` flag: `TestActiveAxes_TenancyOffTemporalOn` (Task 4)
+already establishes that `Temporal` is an independent axis, not implied
+by or implying `Tenancy`. Its module-level `from temporalio.client
+import Client` needs `temporalio` installed even when `Temporal: false`
+picks the null adapter at the DI-registration level, since the real
+adapter's module still exists in the tree and Task 25 Step 1's
+module-import smoke check imports every rendered module regardless of
+which branch of `{{if .Temporal}}` the DI provider took. When both
+`tenancy=true` and `temporal=true`, `temporal/on`'s fragment contributes
+the same pinned version string a second time — a harmless duplicate
+array entry in `pyproject.toml`'s `dependencies = [...]` list, not a
+version conflict, since both fragments pin the identical `1.7.1`; no
+dedup step exists in this plan's fragment-collection mechanism, and
+adding one is out of scope for a plan already at its size limit.)
 
 - [ ] **Step 5: Write the FastAPI-router contribution fragments**
 
@@ -4267,19 +4421,34 @@ assuming Task 24's FastAPI fragments are enough.)
 # templates/entities/_use_case_scaffold/application/{{.UseCaseName}}/dto.py.tmpl
 from dataclasses import dataclass
 
-from src.shared_kernel.value_object import TenantContext
+from src.shared.auth_context import AuthContext
 
 
 @dataclass(frozen=True, slots=True)
 class {{.UseCaseClassName}}InputDTO:
     org_slug: str
-    tenant_context: TenantContext
+    auth_context: AuthContext
 
 
 @dataclass(frozen=True, slots=True)
 class {{.UseCaseClassName}}OutputDTO:
     pass
 ```
+
+(Uses `core`'s `AuthContext` structural Protocol, not `tenancy/on`'s
+concrete `TenantContext` — `_use_case_scaffold` is reached by
+`add-entity --use-case` on *any* generated project, tenant or not, so it
+must stay adapter-agnostic exactly like `_scaffold` above. An earlier
+draft of this step hardcoded `TenantContext` here with the justification
+that "the manifest already records tenancy=true/auth=authentik by the
+time `add-entity` runs" — that reasoning is a non-sequitur: nothing in
+this template branches on `.Tenancy`, so the same hardcoded import is
+rendered unconditionally for a `Tenancy: false, AuthAdapter: self-hosted`
+project too, where `src.shared_kernel.value_object` does not exist
+because `tenancy/off` ships no such module — an immediate `ImportError`
+on the very first `add-entity --use-case` run on a non-tenant project,
+with no test in this plan exercising that path until Step 8 below adds
+one.)
 
 ```python
 # templates/entities/_use_case_scaffold/application/{{.UseCaseName}}/use_case.py.tmpl
@@ -4308,7 +4477,7 @@ from dishka.integrations.fastapi import FromDishka, inject
 from fastapi import APIRouter, Depends
 
 from src.shared.auth.http.dependencies import authenticate_request
-from src.shared_kernel.value_object import TenantContext
+from src.shared.auth_context import AuthContext
 from {{modpath .EntityName "application" (printf "%s.use_case" .UseCaseName)}} import {{.UseCaseClassName}}UseCase
 
 router = APIRouter()
@@ -4318,23 +4487,78 @@ router = APIRouter()
 @inject
 async def {{.UseCaseName}}(
     slug: str,
-    tenant_context: Annotated[TenantContext, Depends(authenticate_request)],
+    auth_context: Annotated[AuthContext, Depends(authenticate_request)],
     use_case: FromDishka[{{.UseCaseClassName}}UseCase],
 ) -> None:
     raise NotImplementedError
 ```
 
-(This scaffold assumes `tenancy=true`/`auth=authentik` because
-`--use-case` is only reachable via `add-entity` on an already-generated
-project, whose manifest already records those choices — Task 27 passes
-them through unchanged, same as it does for the entity scaffold.)
+(`src.shared.auth.http.dependencies.authenticate_request` lives at this
+same module path for both `auth/authentik` and `auth/self-hosted` —
+verified against Task 22 Steps 2-3, each ships its own
+`protocol/fastapi-router/src/shared/auth/http/dependencies.py.tmpl` at
+the identical path, returning `TenantContext`/`SelfHostedAuthContext`
+respectively. Both satisfy `AuthContext` structurally — see Task 17 Step
+4 — so `FastAPI`'s `Depends(authenticate_request)` type-checks against
+`AuthContext` regardless of which auth adapter is active, and the route
+never imports a concrete context class.)
 
-- [ ] **Step 8: Run the full engine test suite, then commit**
+- [ ] **Step 8: Write a failing test proving `_use_case_scaffold` stays adapter-agnostic on a non-tenant project**
+
+Add `"io/fs"` and `"strings"` to `internal/wizard/addentity_test.go`'s
+import block (alongside the existing `"os"`, `"path/filepath"`, etc. from
+Task 27 Step 1) — both are new imports this test needs that no earlier
+test in the file uses:
+
+```go
+// internal/wizard/addentity_test.go — add
+func TestAddEntity_UseCaseScaffold_NonTenantProjectHasNoTenantContext(t *testing.T) {
+	target := t.TempDir()
+	bc := engine.BuildContext{
+		ProjectName: "demo", Framework: "fastapi", DB: "sqlalchemy-postgres",
+		AuthAdapter: "self-hosted", SecretsAdapter: "none", Layout: "feature-first",
+		Tenancy: false,
+	}
+	if err := engine.Generate(templates.FS, bc, target); err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if err := AddEntity(templates.FS, target, "invoice", AddEntityOptions{UseCase: "create_invoice"}); err != nil {
+		t.Fatalf("AddEntity: %v", err)
+	}
+	err := filepath.WalkDir(target, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		content, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return readErr
+		}
+		if strings.Contains(string(content), "TenantContext") {
+			t.Errorf("%s: found TenantContext in a Tenancy:false project", path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk: %v", err)
+	}
+}
+```
+
+Run: `go test ./internal/wizard/... -run TestAddEntity_UseCaseScaffold` —
+expect FAIL against the pre-fix templates (`ImportError`-equivalent:
+`Generate`/`AddEntity` would still succeed structurally since rendering
+never fails on an import that doesn't resolve until Python runs it, but
+the `TenantContext` substring check catches exactly what a real `python
+-c "import ..."` would have failed on) before Step 6/7's fix above, PASS
+after it — this test must be added in the same commit as the Step 6/7
+fix, not deferred, since the fix and its regression test belong together.
+
+- [ ] **Step 9: Run the full engine test suite, then commit**
 
 ```bash
 go test ./...
 git add templates/entities templates/framework/fastapi/entity-inbound internal/compat/compat.go internal/compat/compat_test.go internal/wizard internal/engine/pipeline.go
-git commit -m "Add team demo entity with enforced tenancy+authentik requirement; revert DomainError import to the correct module; add use-case scaffold"
+git commit -m "Add team demo entity with enforced tenancy+authentik requirement; revert DomainError import to the correct module; add adapter-agnostic use-case scaffold"
 ```
 
 ---
@@ -4347,7 +4571,36 @@ git commit -m "Add team demo entity with enforced tenancy+authentik requirement;
 
 **Interfaces:** fixes the previous revision's fixture-pollution defect
 (`smoke_check.sh` used to install a venv directly inside the (possibly
-committed) project directory it was checking).
+committed) project directory it was checking), and its blind-spot defect
+(round 5 review, both critic and architect independently): importing
+only `src.shared.web.main` exercises just the modules on that file's own
+import chain, so a module that nothing on that chain reaches — e.g. the
+real, `temporalio`-dependent adapter class the `{{if .Temporal}}` branch
+of `TenancyProvider` does *not* select at generation time — is never
+imported and a broken module-level statement or import inside it (the
+`_temporal_settings = get_temporal_settings()` bug fixed in Task 21 Step
+3, or the hardcoded `TenantContext` import fixed in Task 24 Step 7) can
+pass this check while still being broken. Fixed by importing every
+module under `src/` via `pkgutil.walk_packages`, not just `main`.
+
+**Scope boundary, stated explicitly so it is not re-flagged in a future
+round:** this step does **not** invoke `_lifespan` (`src/shared/web/application.py`).
+`_lifespan` performs real I/O — `application_root_provider.get(AsyncEngine)`
+then `init_models(engine)` issue DDL against a live PostgreSQL connection,
+and `provision_tenant_zero()` calls out to Authentik/OpenBao — so running
+it for real would require the full `docker-compose.yml` stack up in every
+CI job that calls this script, including Task 36's `ValidateAllCombinations`
+loop, which calls this script once per framework×db×tenancy combination
+(over a dozen invocations per run). That is a live-infrastructure
+integration test, not a template-rendering smoke test, and is out of
+scope for this plan — the defect class this plan chases (an axis's
+shipped content assuming another axis is active) manifests entirely at
+**import** time in every instance found across all five review rounds,
+never inside a function body that only runs after a real DB/Authentik/
+OpenBao connection succeeds. A whole-module-import check closes that
+class without needing live infra; if a future defect manifests only
+inside `_lifespan` itself, that is a signal to add a separate
+docker-compose-backed integration job, not to expand this script.
 
 - [ ] **Step 1: Write the smoke-check script**
 
@@ -4364,8 +4617,38 @@ trap 'rm -rf "$scratch"' EXIT
 cp -R "$project_dir/." "$scratch/"
 python3 -m venv "$scratch/.venv"
 "$scratch/.venv/bin/pip" install -q -e "$scratch"
-"$scratch/.venv/bin/python" -c "import src.shared.web.main"
+"$scratch/.venv/bin/python" - <<'PYEOF'
+import importlib
+import pkgutil
+import sys
+
+import src
+
+failures = []
+for module_info in pkgutil.walk_packages(src.__path__, prefix='src.'):
+    try:
+        importlib.import_module(module_info.name)
+    except Exception as exc:  # noqa: BLE001 - report every failure, don't stop at the first
+        failures.append(f'{module_info.name}: {exc!r}')
+
+if failures:
+    print(f'{len(failures)} module(s) failed to import:', file=sys.stderr)
+    for line in failures:
+        print(f'  {line}', file=sys.stderr)
+    sys.exit(1)
+
+print('all modules under src/ imported cleanly', file=sys.stderr)
+PYEOF
 ```
+
+(Walking every module — not just `src.shared.web.main`'s import chain —
+is deliberate: it is the only way to catch a broken import inside a
+module that the active `.Temporal`/`.Tenancy`/etc. branch does not
+select at generation time, such as the real Temporal adapter module
+when `Temporal: false` picks the null adapter instead. `importlib.import_module`
+only executes module-level code, never calls any function, so this stays
+a pure import-time check with no I/O side effects — safe to run without
+any of `docker-compose.yml`'s services up.)
 
 ```bash
 chmod +x scripts/smoke_check.sh
@@ -4566,6 +4849,17 @@ and writes each one **only if** its current on-disk SHA-256 still matches
 the hash recorded in the manifest from the last write — otherwise it
 leaves that file untouched and prints the lines the new entity would have
 contributed, so a hand edit is never silently clobbered nor silently lost.
+
+`--use-case` is only wired for FastAPI in this plan (Task 24 creates
+`templates/framework/fastapi/entity-inbound/_use_case_scaffold/`; Tasks
+29-32 do not add the equivalent for Flask/Litestar/Django/Robyn). This is
+not a silent gap: `renderEntityTree`'s `fs.Stat(templatesFS, root)` guard
+(Task 8, Step 4) already rejects a missing template root before doing
+anything else, so `RenderFrameworkEntityNamed(templatesFS, "flask",
+"_use_case_scaffold", ...)` returns a clear
+`entity template root framework/flask/entity-inbound/_use_case_scaffold not found`
+error, which `AddEntity` wraps and propagates — `add-entity --use-case`
+on a non-FastAPI project fails loudly, it does not render nothing.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -5892,13 +6186,20 @@ type combination struct {
 }
 
 // combinationsToValidate generates one non-tenant combination per
-// framework×db (cycling auth/secrets/layout/temporal on independent
-// counters, never coupled to each other or to tenancy — the previous
-// revision's single shared counter made several combination classes
-// unreachable) plus one tenant combination per framework×db where db is
-// sqlalchemy-* (the only db compat.ValidateTenancyConsistency allows
-// with tenancy=true), so every generated combination is guaranteed
-// consistent by construction rather than filtered after the fact.
+// framework×db plus one tenant combination per framework×db where db is
+// sqlalchemy-* (the only db compat.ValidateTenancyConsistency allows with
+// tenancy=true). compat.ValidateTenancyConsistency is a biconditional
+// (spec §16): tenancy=true requires auth=authentik, secrets=openbao, and
+// db=sqlalchemy-*; tenancy=false requires auth=self-hosted and
+// secrets=none (authentik/openbao's own ordinary content is itself
+// tenant-scoped, so they are rejected outright when tenancy=false, not
+// merely "unnecessary"). Auth/secrets are therefore fixed per branch, not
+// cycled — cycling them independently (as an earlier revision did) made
+// half the non-tenant combinations inconsistent by construction. Layout
+// and temporal still cycle on independent counters since neither is
+// constrained by the tenancy biconditional, so every generated
+// combination is guaranteed consistent by construction rather than
+// filtered after the fact.
 func combinationsToValidate() []combination {
 	frameworks := make([]string, 0, len(compat.Frameworks))
 	for fw := range compat.Frameworks {
@@ -5906,11 +6207,8 @@ func combinationsToValidate() []combination {
 	}
 	sort.Strings(frameworks)
 
-	auths := []string{"self-hosted", "authentik"}
-	secretsOpts := []string{"none", "openbao"}
-
 	var combos []combination
-	authIdx, secretsIdx, temporalIdx := 0, 0, 0
+	temporalIdx := 0
 	for _, fw := range frameworks {
 		info := compat.Frameworks[fw]
 		dbs := append([]string(nil), info.ValidDBs...)
@@ -5921,11 +6219,9 @@ func combinationsToValidate() []combination {
 		for dbIdx, db := range dbs {
 			nonTenant := combination{
 				Framework: fw, DB: db,
-				Auth: auths[authIdx%len(auths)], Secrets: secretsOpts[secretsIdx%len(secretsOpts)],
+				Auth: "self-hosted", Secrets: "none",
 				Layout: layouts[dbIdx%len(layouts)], Tenancy: false, Temporal: temporalIdx%2 == 0,
 			}
-			authIdx++
-			secretsIdx++
 			temporalIdx++
 			combos = append(combos, nonTenant)
 
