@@ -2499,6 +2499,7 @@ Run: `go test ./internal/wizard/... -run TestRunInteractive` — FAIL.
 package wizard
 
 import (
+	"slices"
 	"sort"
 
 	"projectgen/internal/compat"
@@ -2542,7 +2543,7 @@ func RunInteractive(p Prompter) (engine.BuildContext, string, error) {
 	}
 
 	validDBs, _ := compat.ValidDBsFor(framework)
-	frameworkSupportsTenancy := contains(validDBs, "sqlalchemy-postgres") || contains(validDBs, "sqlalchemy-mysql")
+	frameworkSupportsTenancy := slices.Contains(validDBs, "sqlalchemy-postgres") || slices.Contains(validDBs, "sqlalchemy-mysql")
 
 	var tenancy bool
 	if frameworkSupportsTenancy {
