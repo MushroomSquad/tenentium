@@ -75,6 +75,24 @@ services:
       authentik-server:
         condition: service_started
 
+  # Optional: uncomment if you want Temporal for the tenancy namespace hook
+  # (TEMPORAL_ENABLED=true). Left out by default — the kernel works fine
+  # without it (see src/tenancy/infrastructure/adapters/outbound/temporal/
+  # NullTemporalTenancyAdapter and docs/ARCHITECTURE.md).
+  #
+  # temporal:
+  #   image: temporalio/auto-setup:1.25
+  #   environment:
+  #     DB: postgres12
+  #     POSTGRES_USER: platform
+  #     POSTGRES_PWD: ${POSTGRES_PASSWORD:-dev}
+  #     POSTGRES_SEEDS: postgres
+  #   ports:
+  #     - "7233:7233"
+  #   depends_on:
+  #     postgres:
+  #       condition: service_healthy
+
 volumes:
   postgres_data:
   openbao_data:
