@@ -146,7 +146,18 @@ func Generate(templatesFS fs.FS, bc BuildContext, targetDir string) error {
 	if err != nil {
 		return fmt.Errorf("creating temp dir: %w", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() {
+		// After a successful os.Rename below, tmpDir no longer exists at
+		// this path (it was moved to targetDir), so RemoveAll is a no-op
+		// and returns nil. This only does real work — and can only fail —
+		// on an earlier error return, where it is best-effort: a failure
+		// here must not be swallowed silently (it would otherwise orphan
+		// a ".projectgen-*" directory next to targetDir's parent with no
+		// diagnostic), but it also must not change Generate's own error.
+		if rmErr := os.RemoveAll(tmpDir); rmErr != nil {
+			fmt.Fprintf(os.Stderr, "projectgen: warning: failed to clean up temp dir %s: %v\n", tmpDir, rmErr)
+		}
+	}()
 
 	for _, f := range allFiles {
 		full := filepath.Join(tmpDir, f.RelPath)
