@@ -478,7 +478,7 @@ Reading the live code (again, during this amendment, not from memory):
 groups), write to a Postgres-backed tenant registry, and reference
 OpenBao's tenant secret namespace — this is not incidental coupling to be
 engineered away, it is what tenant provisioning *is* in this codebase
-(consistent with `docs/architecture.md`'s own description of the
+(consistent with `docs/ARCHITECTURE.md`'s own description of the
 Tenant Zero bootstrap). **Fix:** `tenancy=true` is a compat-enforced
 combination, not an independently swappable axis: it requires
 `auth=authentik`, `db` to be a `sqlalchemy-*` variant, and
@@ -553,3 +553,57 @@ biconditional: `tenancy=false` now also rejects `auth=authentik` and
 `secrets=openbao`, not just the reverse. `temporal` is unaffected — it
 remains the one genuinely independent axis in this combination, per
 `NullTemporalTenancyAdapter`'s real optionality.
+
+## 17. Fifth Amendment (2026-09-14, post fifth and sixth-round review): `dishka` is a protocol-gated dependency, and tenancy carries its own framework constraint
+
+A fifth review round found the same recurring defect — "axis A's shipped
+content assumes axis B is active" — one layer further out than any prior
+round: at the *third-party dependency* level, not the import-graph level.
+`src/shared/db/provider.py`, `src/shared/authentik/provider.py`,
+`src/secrets/infrastructure/adapters/outbound/openbao/provider.py`, and
+`src/shared/temporal/provider.py` all import `dishka` at module level
+and nothing else framework-specific — no `fastapi`, no `flask`. Because
+none of them import a web framework, an earlier revision of the plan
+classified them as axis-agnostic "ordinary content," rendered
+unconditionally whenever their axis is selected, regardless of
+framework. But `dishka` itself is only installed when the active
+framework declares the `dishka` composition protocol (fastapi/flask/
+litestar); Django and Robyn are manually wired and never install it.
+The result: any Django or Robyn project selecting `db=sqlalchemy-*`,
+`auth=authentik`, `secrets=openbao`, or `temporal=on` would render a
+module importing a package `pyproject.toml` never lists.
+
+**Generalization:** "does this file import the active framework
+directly" is not the test for whether a file belongs under
+`protocol/<protocol>/` instead of an axis's ordinary content. The
+correct test is "does this file depend on anything that is only
+guaranteed present because a specific composition protocol is declared"
+— `dishka` itself is exactly such a dependency, imported the same way by
+every DI-registration file regardless of which web framework (if any)
+ultimately uses it. **Fix:** each of the four provider files above moves
+from ordinary content to `protocol/dishka/<same relative path>`, next to
+its own `di-import`/`di-provide` fragments (mirroring the pattern
+`tenancy/on`'s `TenancyProvider` already used for `protocol/fastapi-router/`).
+No dedicated `dishka` dependency fragment is needed for any of them:
+`framework/fastapi`, `framework/flask`, and `framework/litestar` each
+already contribute `dishka>=1.10.1` unconditionally from their own
+`fragment.deps.toml.tmpl`, and a `protocol/dishka/` file only ever
+renders when one of those three frameworks is active.
+
+A sixth review round, in the same pass, found that `tenancy=true` itself
+has an analogous but distinct gap: `tenancy/on`'s domain/application/
+outbound-adapter content is genuinely framework-agnostic ordinary
+content and renders correctly for any framework, but the HTTP
+routes/provider/bootstrap that make a tenant reachable exist only under
+`protocol/fastapi-router/` (§15.2) — so a Flask/Litestar/Robyn project
+with `tenancy=true` would render all of tenancy's domain logic with
+**no way to reach it**, the same "syntactically valid but silently
+unregistered" failure §15.4 names for entities, just one level up: an
+axis, not only an entity, can require a specific framework. **Fix:**
+`compat.ValidateTenancyFrameworkSupport(tenancy bool, framework string)`
+rejects `tenancy=true` for any framework other than `fastapi` in this
+revision, called alongside `compat.ValidateTenancyConsistency` at every
+input mode (config file, flags, interactive wizard, `Generate`,
+Task 36's combination validator) — the same "wire it into all N
+call sites, listed explicitly" discipline §14.6/Amendment Four already
+established for `ValidateEntities`.

@@ -1,4 +1,4 @@
-# Project Generator Implementation Plan (Rev 5 — post fifth critic/architect review round)
+# Project Generator Implementation Plan (Rev 6 — post sixth critic/architect review round)
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -13,24 +13,118 @@ Each axis directory has up to three parts: ordinary content (rendered
 always, once its axis value is selected), `contrib/<protocol>/` fragments
 (collected only for protocols the active framework declares — spec §14.1),
 and `protocol/<protocol>/` framework-specific full files (rendered only for
-protocols the active framework declares — spec §14.2). Composition-root
-files (a framework's `providers.py`, `router.py`, exception map) are
-assembled from the fragments every active axis/entity contributed for that
-framework's protocols. Entity file paths resolve through a pluggable
-layout strategy; entities depend on `core`'s structural `AuthContext`
-type, never on a concrete tenancy/auth class (spec §14.3). Generation is
-atomic, and package `__init__.py` files are derived from the actual
-rendered file set (spec §14.4), never enumerated. A wizard (interactive,
-config-file, or flags) builds the `BuildContext`; the same engine, driven
-by an existing project's `.generator/manifest.yaml`, powers `add-entity`,
-including regenerating composition-root files (hash-guarded against hand
-edits — spec §14.6).
+protocols the active framework declares — spec §14.2) — placement in
+`protocol/<protocol>/` is required not just for files that import a web
+framework directly, but for any file depending on something only a
+declared protocol guarantees is installed, `dishka` included (spec §17).
+Composition-root files (a framework's `providers.py`, `router.py`,
+exception map) are assembled from the fragments every active axis/entity
+contributed for that framework's protocols. Entity file paths resolve
+through a pluggable layout strategy; entities depend on `core`'s
+structural `AuthContext` type, never on a concrete tenancy/auth class
+(spec §14.3). Generation is atomic, and package `__init__.py` files are
+derived from the actual rendered file set (spec §14.4, `engine.DeriveInitFiles`),
+never enumerated — `add-entity` reuses the same derivation against an
+on-disk project. A wizard (interactive, config-file, or flags) builds
+the `BuildContext`; the same engine, driven by an existing project's
+`.generator/manifest.yaml`, powers `add-entity`, including regenerating
+composition-root files (hash-guarded against hand edits — spec §14.6).
+An axis, not only an entity, can carry its own framework requirement —
+`tenancy=true` is fastapi-only in this revision, enforced by
+`compat.ValidateTenancyFrameworkSupport` (spec §17) the same way
+`compat.EntityRequirements` restricts `team`.
 
 **Tech Stack:** Go 1.22+, `text/template`, `embed`, `github.com/AlecAivazis/survey/v2`, `gopkg.in/yaml.v3`. Generated projects remain Python (FastAPI/Django/Flask/Litestar/Robyn).
 
-**Spec:** `docs/superpowers/specs/2026-09-11-project-generator-design.md` (§13, §14, §15, and §16 are all load-bearing for this revision).
+**Spec:** `docs/superpowers/specs/2026-09-11-project-generator-design.md` (§13-§17 are all load-bearing for this revision).
 
-## Revision Note (Rev 5, current)
+## Revision Note (Rev 6, current)
+
+A sixth review round (critic and architect run in parallel against Rev
+5) both rejected it, and between them found a wider set of issues than
+any prior round — see spec §17 for the two design-level additions this
+uncovered. Fixed in this revision:
+
+- **Critic Critical #1 / spec §17**: `dishka` is a protocol-gated
+  dependency, not framework-agnostic — `DbProvider`, `AuthentikProvider`,
+  `OpenBAOProvider`, and `TemporalProvider` (Tasks 19/22/23/33) all
+  imported `dishka` at module level from what was classified as ordinary
+  content, rendering unconditionally into Django/Robyn projects that
+  never install `dishka`. All four move to `protocol/dishka/`.
+- **Critic Critical #2**: Task 31 (`framework/django`) never contributed
+  a `django` dependency at all — fixed, plus a `DJANGO_SECRET_KEY` env
+  fragment.
+- **Critic Critical #3**: Task 33 (`db/sqlalchemy-mysql`) copied a
+  `base.py.tmpl` that never existed and omitted the real `base/`
+  *package* (`models.py`/`repository.py`/`scpecifications.py`) entirely —
+  every `sqlalchemy-mysql` project was broken. Fixed, including the
+  drift test's file list.
+- **Critic Critical #4**: the round-5 regression test for the
+  `_use_case_scaffold`/`AuthContext` fix could not itself pass (`Generate`
+  called with an already-existing directory, and no
+  `RegisterFastAPIComposition` call). Fixed.
+- **Architect B1/B2**: Task 21's own round-5 fix was self-contradictory —
+  its render-time assertion could never pass on the configuration it was
+  written for, because `temporal_tenancy_adapter.py.tmpl` stayed
+  ordinary content with an unconditional `temporalio` dependency backing
+  it. Fixed by wrapping the whole file body in `{{if .Temporal}}` instead
+  and dropping the unconditional dependency.
+- **Architect B3/B4 (Django)**: the smoke check's whole-module walk
+  (round 5) surfaced a real `src.{{.ProjectName}}` vs `{{.ProjectName}}`
+  module-path mismatch in `wsgi.py`/`manage.py`/`ROOT_URLCONF` that the
+  task's own `manage.py`-based verification command couldn't see; and
+  the Files list still listed `settings.py`/`urls.py` as ordinary
+  content alongside their composition-template versions, which would
+  collide. Both fixed, with one path convention stated once and used
+  consistently.
+- **Architect B5 / spec §17**: `tenancy=true` was selectable (and
+  generated by Task 36's validator) for Flask/Litestar/Robyn, none of
+  which get tenancy's HTTP routes/provider/bootstrap — rendering dead,
+  unreachable domain logic. Fixed via a new
+  `compat.ValidateTenancyFrameworkSupport`, wired into all five input
+  modes plus the validator, mirroring how `ValidateEntities` was wired
+  in Rev 4.
+- **Architect B6 / Critic Major #5**: Tasks 24/29 explicitly said
+  Litestar/Django/Robyn's generic `_scaffold` needed the same
+  composition-fragment treatment Flask got, then Tasks 30-32 didn't do
+  it — `add-entity` on those three frameworks wrote files and reported
+  success while registering nothing reachable. Fixed for all three.
+- **Critic Major #1**: `RunInteractive` (Task 14) called
+  `compat.ValidateEntities` before Task 24 defines it — a compile error
+  at Task 14's own test step. Fixed by moving the call to Task 24, where
+  the other four call sites already live.
+- **Critic Major #4**: `--secrets` and every field of `LoadConfig` (auth,
+  secrets, project name) were unvalidated, unlike `--auth`'s round-5
+  fix — fixed via one shared `validateAdapters` helper plus
+  `ValidateIdentifier` wired into `LoadConfig`.
+- **Critic Major #6**: `AddEntity` never derived `__init__.py` for a
+  freshly scaffolded entity's directories, unlike `Generate` — fixed by
+  extracting `Generate`'s derivation into exported `engine.DeriveInitFiles`
+  and calling it from `AddEntity` too, seeded from the on-disk tree.
+- A self-inflicted instance of the same class the critic just found:
+  `temporal/on`'s own `provider.py` (`TemporalProvider`) had the
+  identical unconditional-`dishka`-import defect and had not been named
+  by either reviewer — caught and fixed while applying the db/auth/secrets
+  fixes, using the same `protocol/dishka/` treatment.
+- A round of smaller fixes: stale `contrib/dishka` cross-references
+  throughout the plan updated to `protocol/dishka`; Task 29's Files list
+  claimed a compat change Task 24 already made and cited a test name
+  that doesn't exist; a `flag` import missing from `cmd/generator/main.go`
+  once Task 27 needs it; `core/default`'s env fragment carried
+  FastAPI-only settings into every framework, moved to `framework/fastapi`;
+  `secrets/openbao` was missing an explicit `requests` pin and the
+  `import asyncio` in `application.py` stayed unconditional despite its
+  only call site being `{{if .Tenancy}}`-guarded; `pkgutil.walk_packages`
+  had no `onerror` handler, so a broken `__init__.py` could silently hide
+  an entire subtree from Task 25's smoke check; a dead `func init(){}`
+  in Task 18; and an explicit `git rm -r src/` step was missing, so the
+  fully-ported `src/` tree and the retired `generator/new_context.py`
+  would otherwise linger in the repository forever.
+
+All of the above are fixed in this revision. A seventh review round is
+the next step.
+
+## Prior Revision Note (Rev 4 → Rev 5)
 
 A fifth review round (after Rev 4's "final patch pass") found: a compile
 error introduced by that patch pass itself (`interactive.go` called an
@@ -44,23 +138,19 @@ Task 21's Temporal split was incomplete — a **module-level statement**
 (`_temporal_settings = get_temporal_settings()`), not just an import,
 remained unguarded, and the step's own render-time assertion checked only
 for the substring `temporalio`, missing `temporal_settings`/
-`get_temporal_settings` — both fixed, and `tenancy/on`'s real Temporal
-adapter module (rendered unconditionally as ordinary content whenever
-`tenancy=true`, independent of the `Temporal` flag) turned out to need
-its own unconditional `temporalio` dependency contribution, since it is
-not always the one that `temporal/on`'s fragment also contributes; and a
-sixth layer of the plan's recurring defect class, found by the critic:
-`_use_case_scaffold` (Task 24's `add-entity --use-case` template)
+`get_temporal_settings` — both fixed (and revisited again in Rev 6 — see
+above — once the fix itself turned out to be self-contradictory);
+and a sixth layer of the plan's recurring defect class, found by the
+critic: `_use_case_scaffold` (Task 24's `add-entity --use-case` template)
 hardcoded `tenancy/on`'s concrete `TenantContext` instead of `core`'s
 `AuthContext`, breaking on any non-tenant project — fixed, with a new
-regression test. Task 25's smoke check was also strengthened from
-importing only `src.shared.web.main` to importing every module under
-`src/`, closing the general case of "a module nothing on the active
-import chain reaches still has a broken import" rather than relying on
-review rounds to keep finding one instance at a time — see that task's
-stated scope boundary for why this still stops short of invoking
-`_lifespan` for real. All of the above are fixed in this revision; a
-sixth review round is the next step, not assumed to be unnecessary.
+regression test (also revisited in Rev 6 — the test itself didn't work).
+Task 25's smoke check was also strengthened from importing only
+`src.shared.web.main` to importing every module under `src/`, closing
+the general case of "a module nothing on the active import chain reaches
+still has a broken import" rather than relying on review rounds to keep
+finding one instance at a time — see that task's stated scope boundary
+for why this still stops short of invoking `_lifespan` for real.
 
 ## Prior Revision Note (Rev 3 → Rev 4)
 
@@ -617,6 +707,28 @@ func ValidateTenancyConsistency(tenancy bool, db, authAdapter, secretsAdapter st
 	return nil
 }
 
+// tenancySupportedFrameworks lists frameworks whose FastAPI-router-shaped
+// protocol subtree tenancy/on actually renders into (TenancyProvider,
+// tenancy's inbound HTTP routes, bootstrap.py — Task 21) in this
+// revision. tenancy/on's ordinary content (domain/application/outbound
+// adapters) renders for any framework regardless, but without this check
+// a Flask/Litestar/Robyn project with tenancy=true would render all of
+// that with no way to reach it — the same "syntactically valid but
+// silently unregistered" failure spec §15.4 exists to prevent for
+// entities, one level up: an axis, not just an entity, can have a
+// framework requirement. Round-6 architect review, finding B5.
+var tenancySupportedFrameworks = []string{"fastapi"}
+
+func ValidateTenancyFrameworkSupport(tenancy bool, framework string) error {
+	if !tenancy {
+		return nil
+	}
+	if !contains(tenancySupportedFrameworks, framework) {
+		return fmt.Errorf("tenancy=true is only supported for framework=fastapi in this revision (tenancy's HTTP routes/provider/bootstrap have no protocol subtree for %q yet), got framework=%q", framework, framework)
+	}
+	return nil
+}
+
 func contains(xs []string, x string) bool {
 	for _, v := range xs {
 		if v == x {
@@ -658,6 +770,20 @@ func TestValidateTenancyConsistency_TenancyOnRequiresAuthentikSQLAlchemyOpenbao(
 	}
 	if err := ValidateTenancyConsistency(true, "sqlalchemy-postgres", "authentik", "none"); err == nil {
 		t.Fatalf("expected error: tenancy=true with secrets=none")
+	}
+}
+
+func TestValidateTenancyFrameworkSupport(t *testing.T) {
+	if err := ValidateTenancyFrameworkSupport(true, "fastapi"); err != nil {
+		t.Fatalf("expected fastapi to support tenancy, got %v", err)
+	}
+	if err := ValidateTenancyFrameworkSupport(false, "flask"); err != nil {
+		t.Fatalf("expected no error when tenancy=false regardless of framework, got %v", err)
+	}
+	for _, fw := range []string{"flask", "litestar", "django", "robyn"} {
+		if err := ValidateTenancyFrameworkSupport(true, fw); err == nil {
+			t.Fatalf("expected tenancy=true with framework=%q to be rejected", fw)
+		}
 	}
 }
 ```
@@ -1956,6 +2082,30 @@ func TestGenerate_TargetAlreadyExists_Errors(t *testing.T) {
 		t.Fatalf("expected error when target directory already exists")
 	}
 }
+
+func TestDeriveInitFiles_SkipsExistingSkipsNonSrc_CreatesNewOnes(t *testing.T) {
+	existing := map[string][]byte{"src/billing/__init__.py": nil}
+	files := []RenderedFile{
+		{RelPath: "src/billing/domain/policies.py", Content: []byte("# x")},
+		{RelPath: "pyproject.toml", Content: []byte("# not under src")},
+	}
+	got := DeriveInitFiles(existing, files)
+	paths := map[string]bool{}
+	for _, f := range got {
+		paths[f.RelPath] = true
+	}
+	if paths["src/billing/__init__.py"] {
+		t.Errorf("expected src/billing/__init__.py to be skipped, already exists")
+	}
+	if !paths["src/billing/domain/__init__.py"] || !paths["src/__init__.py"] {
+		t.Errorf("expected src/__init__.py and src/billing/domain/__init__.py to be derived, got %+v", got)
+	}
+	for _, f := range got {
+		if strings.HasPrefix(f.RelPath, "pyproject") {
+			t.Errorf("derived an __init__.py outside src/: %s", f.RelPath)
+		}
+	}
+}
 ```
 
 - [ ] **Step 2: Run test to verify it fails**
@@ -1997,6 +2147,9 @@ func Generate(templatesFS fs.FS, bc BuildContext, targetDir string) error {
 		protocols, _ = compat.ProtocolsFor(bc.Framework)
 	}
 	if err := compat.ValidateTenancyConsistency(bc.Tenancy, bc.DB, bc.AuthAdapter, bc.SecretsAdapter); err != nil {
+		return err
+	}
+	if err := compat.ValidateTenancyFrameworkSupport(bc.Tenancy, bc.Framework); err != nil {
 		return err
 	}
 
@@ -2092,26 +2245,15 @@ func Generate(templatesFS fs.FS, bc BuildContext, targetDir string) error {
 
 	// Derive __init__.py files from the actual rendered .py file set,
 	// bounded to the "src" tree (spec §14.4) — never a static list.
-	needsInit := map[string]bool{}
-	for _, f := range allFiles {
-		if !strings.HasSuffix(f.RelPath, ".py") {
-			continue
-		}
-		dir := filepath.Dir(f.RelPath)
-		for dir == "src" || strings.HasPrefix(dir, "src/") {
-			needsInit[dir] = true
-			if dir == "src" {
-				break
-			}
-			dir = filepath.Dir(dir)
-		}
-	}
-	for dir := range needsInit {
-		initPath := filepath.Join(dir, "__init__.py")
-		if _, exists := seen[initPath]; !exists {
-			if err := addFile(RenderedFile{RelPath: initPath, Content: []byte{}}); err != nil {
-				return err
-			}
+	// Factored into DeriveInitFiles (below) so wizard.AddEntity (Task 27)
+	// can reuse the exact same derivation against files newly scaffolded
+	// into an already-generated project — round-6 critic Major #6 found
+	// an earlier draft of AddEntity skipped this step entirely, so a
+	// freshly added entity's directories never got an __init__.py while
+	// every directory Generate created did.
+	for _, f := range DeriveInitFiles(seen, allFiles) {
+		if err := addFile(f); err != nil {
+			return err
 		}
 	}
 
@@ -2152,6 +2294,38 @@ func Generate(templatesFS fs.FS, bc BuildContext, targetDir string) error {
 		return fmt.Errorf("moving generated project into place: %w", err)
 	}
 	return nil
+}
+
+// DeriveInitFiles computes the __init__.py files needed for the "src"
+// tree containing files, skipping any directory whose __init__.py path
+// is already a key in existingFiles (only key presence is checked — the
+// value is ignored, so callers with no need for content, like AddEntity,
+// can populate it with nil). Exported so wizard.AddEntity (Task 27) can
+// derive __init__.py the same way Generate does, against files newly
+// scaffolded into an already-generated project rather than a fresh one.
+func DeriveInitFiles(existingFiles map[string][]byte, files []RenderedFile) []RenderedFile {
+	needsInit := map[string]bool{}
+	for _, f := range files {
+		if !strings.HasSuffix(f.RelPath, ".py") {
+			continue
+		}
+		dir := filepath.Dir(f.RelPath)
+		for dir == "src" || strings.HasPrefix(dir, "src/") {
+			needsInit[dir] = true
+			if dir == "src" {
+				break
+			}
+			dir = filepath.Dir(dir)
+		}
+	}
+	var out []RenderedFile
+	for dir := range needsInit {
+		initPath := filepath.Join(dir, "__init__.py")
+		if _, exists := existingFiles[initPath]; !exists {
+			out = append(out, RenderedFile{RelPath: initPath, Content: []byte{}})
+		}
+	}
+	return out
 }
 ```
 
@@ -2304,6 +2478,23 @@ type fileConfig struct {
 	Entities       []string `yaml:"entities"`
 }
 
+// validateAdapters rejects an empty or unrecognized auth/secrets adapter
+// before it reaches axis rendering, where it would otherwise fail as a
+// confusing "axis template root templates/auth not found" deep inside
+// the engine instead of a clear message at the input-mode boundary.
+// Shared by LoadConfig (here) and ParseFlags (Task 15) — round-6 critic
+// Major #4 found an earlier draft validated `--auth` in ParseFlags only,
+// leaving `--secrets bogus` and every field of `LoadConfig` unchecked.
+func validateAdapters(auth, secrets string) error {
+	if auth != "authentik" && auth != "self-hosted" {
+		return fmt.Errorf("auth adapter must be one of: authentik, self-hosted (got %q)", auth)
+	}
+	if secrets != "openbao" && secrets != "none" {
+		return fmt.Errorf("secrets adapter must be one of: openbao, none (got %q)", secrets)
+	}
+	return nil
+}
+
 func LoadConfig(path string) (engine.BuildContext, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -2316,7 +2507,13 @@ func LoadConfig(path string) (engine.BuildContext, error) {
 	if err := compat.Validate(cfg.Framework, cfg.DB, cfg.Layout); err != nil {
 		return engine.BuildContext{}, err
 	}
+	if err := validateAdapters(cfg.AuthAdapter, cfg.SecretsAdapter); err != nil {
+		return engine.BuildContext{}, err
+	}
 	if err := compat.ValidateTenancyConsistency(cfg.Tenancy, cfg.DB, cfg.AuthAdapter, cfg.SecretsAdapter); err != nil {
+		return engine.BuildContext{}, err
+	}
+	if err := compat.ValidateTenancyFrameworkSupport(cfg.Tenancy, cfg.Framework); err != nil {
 		return engine.BuildContext{}, err
 	}
 	return engine.BuildContext{
@@ -2326,6 +2523,11 @@ func LoadConfig(path string) (engine.BuildContext, error) {
 	}, nil
 }
 ```
+
+(No `ValidateIdentifier(cfg.ProjectName)` call here yet — that function
+is defined by Task 13, which comes *after* this task, so calling it here
+would repeat this same round's Major #1 compile-order mistake one task
+earlier. Task 13 Step 4 below adds this call once the function exists.)
 
 - [ ] **Step 4: Run test to verify it passes, then commit**
 
@@ -2342,6 +2544,7 @@ git commit -m "Add non-interactive config-file input mode with tenancy consisten
 **Files:**
 - Create: `internal/wizard/validate.go`
 - Test: `internal/wizard/validate_test.go`
+- Modify: `internal/wizard/config.go`, `internal/wizard/config_test.go` (wire `ValidateIdentifier` into `LoadConfig` — Step 4)
 
 - [ ] **Step 1: Write the failing test**
 
@@ -2397,12 +2600,51 @@ func ValidateIdentifier(name string) error {
 leading underscores — the previous revision's pattern was stricter than
 the tool it replaces; this one is not.)
 
-- [ ] **Step 4: Run test to verify it passes, then commit**
+- [ ] **Step 4: Wire `ValidateIdentifier` into `LoadConfig` now that it exists, then run tests and commit**
+
+`wizard.LoadConfig` (Task 12) validates `framework`/`db`/`layout`/
+`auth_adapter`/`secrets_adapter` but not `project_name` — round-6 critic
+Major #4. Add, alongside `LoadConfig`'s other checks (before
+`compat.Validate`, to fail on the most basic thing first):
+
+```go
+// internal/wizard/config.go — add as LoadConfig's first validation, right after yaml.Unmarshal
+	if err := ValidateIdentifier(cfg.ProjectName); err != nil {
+		return engine.BuildContext{}, err
+	}
+```
+
+Add a regression test in `config_test.go`:
+
+```go
+func TestLoadConfig_BlankProjectName_Errors(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "project.yaml")
+	os.WriteFile(path, []byte(`
+framework: fastapi
+db: sqlalchemy-postgres
+layout: feature-first
+auth_adapter: self-hosted
+secrets_adapter: none
+`), 0o644)
+	if _, err := LoadConfig(path); err == nil {
+		t.Fatalf("expected error for a config with no project_name")
+	}
+}
+```
+
+Without this, a config file with a blank or invalid `project_name`
+reaches template rendering, where it is interpolated unchecked into
+`POSTGRES_DB: {{.ProjectName}}`, Flask's `Blueprint('{{.EntityName}}',
+…)`-style literals, and `pyproject.toml`'s `name = "{{.ProjectName}}"` —
+producing a broken but syntactically-valid output instead of a clear
+error at the input boundary, the same failure mode `--auth`'s validation
+(Task 15) exists to prevent for that field.
 
 ```bash
 go test ./internal/wizard/...
-git add internal/wizard/validate.go internal/wizard/validate_test.go
-git commit -m "Add identifier validation matching generator/new_context.py's rule"
+git add internal/wizard/validate.go internal/wizard/validate_test.go internal/wizard/config.go internal/wizard/config_test.go
+git commit -m "Add identifier validation matching generator/new_context.py's rule; wire it into LoadConfig"
 ```
 
 ---
@@ -2531,7 +2773,6 @@ Run: `go test ./internal/wizard/... -run TestRunInteractive` — FAIL.
 package wizard
 
 import (
-	"slices"
 	"sort"
 
 	"projectgen/internal/compat"
@@ -2575,7 +2816,17 @@ func RunInteractive(p Prompter) (engine.BuildContext, string, error) {
 	}
 
 	validDBs, _ := compat.ValidDBsFor(framework)
-	frameworkSupportsTenancy := slices.Contains(validDBs, "sqlalchemy-postgres") || slices.Contains(validDBs, "sqlalchemy-mysql")
+	// Round-6 architect review, finding B5: tenancy is only wired for
+	// fastapi in this revision (compat.ValidateTenancyFrameworkSupport,
+	// Task 3) — a ValidDBs-only gate let flask/litestar/robyn (all of
+	// which also list a sqlalchemy-* db) through, generating a project
+	// where tenancy's domain/application/outbound content renders with no
+	// route, provider, or bootstrap to reach it. Suppressing the question
+	// here keeps spec §10's "ineligible question is unselectable, not
+	// asked then rejected" property; ValidateTenancyFrameworkSupport below
+	// is the defense-in-depth backstop, same relationship as the db/layout
+	// checks already have with compat.Validate.
+	frameworkSupportsTenancy := framework == "fastapi"
 
 	var tenancy bool
 	if frameworkSupportsTenancy {
@@ -2644,12 +2895,20 @@ func RunInteractive(p Prompter) (engine.BuildContext, string, error) {
 	if err := compat.ValidateTenancyConsistency(bc.Tenancy, bc.DB, bc.AuthAdapter, bc.SecretsAdapter); err != nil {
 		return engine.BuildContext{}, "", err
 	}
-	if err := compat.ValidateEntities(bc.Entities, bc.Tenancy, bc.AuthAdapter, bc.Framework); err != nil {
+	if err := compat.ValidateTenancyFrameworkSupport(bc.Tenancy, bc.Framework); err != nil {
 		return engine.BuildContext{}, "", err
 	}
 	return bc, target, nil
 }
 ```
+
+(No `compat.ValidateEntities` call here yet — that function does not
+exist until Task 24 Step 1, ten tasks later. Round-6 critic Major #1:
+an earlier draft of this step called it inline anyway, which means
+`go test ./internal/wizard/...` at this task's own Step 4 would fail to
+compile with `undefined: compat.ValidateEntities`. Task 24 Step 1 item 3
+adds this exact call to this function once `ValidateEntities` exists —
+see that task, not here.)
 
 ```go
 // internal/wizard/survey_prompter.go
@@ -2723,6 +2982,9 @@ func TestHasFlagInput(t *testing.T) {
 	if HasFlagInput([]string{"--target", "./out"}) {
 		t.Errorf("--target alone should not count as flag input")
 	}
+	if !HasFlagInput([]string{"--project-name", "acme", "--db", "sqlalchemy-postgres"}) {
+		t.Errorf("--project-name/--db should count as flag input, not just --config/--framework")
+	}
 }
 
 func TestParseFlags_BuildsContextFromFlags(t *testing.T) {
@@ -2765,6 +3027,16 @@ func TestParseFlags_MissingAuth_Errors(t *testing.T) {
 		t.Fatalf("expected error when --auth is omitted (empty string is not a valid adapter)")
 	}
 }
+
+func TestParseFlags_UnrecognizedSecrets_Errors(t *testing.T) {
+	_, _, err := ParseFlags([]string{
+		"--target", "./out", "--project-name", "acme", "--framework", "fastapi",
+		"--db", "sqlalchemy-postgres", "--layout", "feature-first", "--auth", "self-hosted", "--secrets", "bogus",
+	})
+	if err == nil {
+		t.Fatalf("expected error for an unrecognized --secrets value")
+	}
+}
 ```
 
 (`--auth` has no safe default the way `--secrets` does — `"none"` is
@@ -2773,7 +3045,14 @@ leaving it unset must be a flag-parsing error, not something silently
 passed through to `compat.ValidateTenancyConsistency` and then to axis
 rendering, where an empty `AuthAdapter` would fail as a confusing
 `axis template root templates/auth not found` deep inside the engine
-instead of a clear message at the CLI boundary.)
+instead of a clear message at the CLI boundary. Round-6 critic Major #4:
+an earlier draft of this task validated `--auth` this way but left
+`--secrets` completely unchecked — `--secrets bogus` passed
+`compat.ValidateTenancyConsistency` (which only ever tests equality
+against `"openbao"`) and reached the same confusing engine-level error.
+Both flags are now validated together by the shared `validateAdapters`
+helper defined in Task 12's `config.go`, which `LoadConfig` also uses —
+one allow-list, not two independently-maintained ones.)
 
 - [ ] **Step 2: Run test to verify it fails**
 
@@ -2787,17 +3066,30 @@ package wizard
 
 import (
 	"flag"
-	"fmt"
 	"strings"
 
 	"projectgen/internal/compat"
 	"projectgen/internal/engine"
 )
 
+// flagInputMarkers are every flag other than --target whose presence means
+// "the user is driving this run non-interactively" — --target alone (the
+// output directory) is not enough, since the interactive wizard also needs
+// somewhere to write. An earlier draft only recognized --config/--framework,
+// so `generator new --project-name acme --db sqlalchemy-postgres --target
+// ./out` silently fell through to the interactive wizard and discarded
+// every flag the user passed (round-6 critic Minor #15).
+var flagInputMarkers = []string{
+	"--config", "--framework", "--project-name", "--db", "--tenancy",
+	"--layout", "--auth", "--secrets", "--temporal", "--entities",
+}
+
 func HasFlagInput(args []string) bool {
 	for _, a := range args {
-		if a == "--config" || strings.HasPrefix(a, "--config=") || a == "--framework" || strings.HasPrefix(a, "--framework=") {
-			return true
+		for _, marker := range flagInputMarkers {
+			if a == marker || strings.HasPrefix(a, marker+"=") {
+				return true
+			}
 		}
 	}
 	return false
@@ -2831,10 +3123,13 @@ func ParseFlags(args []string) (engine.BuildContext, string, error) {
 	if err := compat.Validate(*framework, *db, *layoutFlag); err != nil {
 		return engine.BuildContext{}, "", err
 	}
-	if *auth != "authentik" && *auth != "self-hosted" {
-		return engine.BuildContext{}, "", fmt.Errorf("--auth must be one of: authentik, self-hosted (got %q)", *auth)
+	if err := validateAdapters(*auth, *secrets); err != nil {
+		return engine.BuildContext{}, "", err
 	}
 	if err := compat.ValidateTenancyConsistency(*tenancy, *db, *auth, *secrets); err != nil {
+		return engine.BuildContext{}, "", err
+	}
+	if err := compat.ValidateTenancyFrameworkSupport(*tenancy, *framework); err != nil {
 		return engine.BuildContext{}, "", err
 	}
 
@@ -2969,16 +3264,20 @@ git commit -m "Fix new/add-entity argument dispatch; add CLI-flags input mode"
 | `src/shared_kernel/value_object.py` (`TenantContext`, `TenantRole`, `PlatformRole`) | `tenancy/on` (ordinary content) | 21 |
 | `src/shared_kernel/policies.py` (`TenantRolePolicy`) | `tenancy/on` (ordinary content) | 21 |
 | `src/tenancy/{domain,application}/**`, outbound adapters | `tenancy/on` (ordinary content) | 21 |
-| `src/tenancy/infrastructure/adapters/inbound/http/**`, `src/tenancy/infrastructure/provider.py` | `tenancy/on/protocol/fastapi-router/**` + `tenancy/on/contrib/dishka/`, `tenancy/on/contrib/fastapi-router/`, `tenancy/on/contrib/fastapi-exceptions/` | 21 |
+| `src/tenancy/infrastructure/adapters/inbound/http/**`, `src/tenancy/infrastructure/provider.py` | `tenancy/on/protocol/fastapi-router/**` (provider.py included — see Task 21) + `tenancy/on/contrib/fastapi-exceptions/` | 21 |
 | `src/shared/web/**`, `src/shared/logging/**` (minus router.py/exception_map.py/providers.py) | `framework/fastapi` (ordinary content) | 18 |
 | `src/shared/di/providers.py`, `src/shared/web/routes/router.py`, `src/shared/web/exception_handling/exception_map.py` | `framework/fastapi/composition/*.tmpl` | 18 |
-| `src/shared/db/**` | `db/sqlalchemy-postgres` (ordinary) + `db/sqlalchemy-postgres/contrib/dishka/` | 19 |
-| `src/shared/authentik/**`, `src/shared/auth/**` (minus `auth/http/**`) | `auth/authentik` (ordinary) + `auth/authentik/contrib/dishka/` | 22 |
-| `src/shared/auth/http/**` | `auth/authentik/protocol/fastapi-router/**` + `auth/authentik/contrib/fastapi-router/` | 22 |
+| `src/shared/db/**` (minus `provider.py`) | `db/sqlalchemy-postgres` (ordinary) | 19 |
+| `src/shared/db/provider.py` | `db/sqlalchemy-postgres/protocol/dishka/` | 19 |
+| `src/shared/authentik/**` (minus `provider.py`), `src/shared/auth/**` (minus `auth/http/**`, `auth/provider.py`) | `auth/authentik` (ordinary) | 22 |
+| `src/shared/authentik/provider.py`, `src/shared/auth/provider.py` | `auth/authentik/protocol/dishka/`, `auth/authentik/protocol/fastapi-router/` respectively | 22 |
+| `src/shared/auth/http/**` | `auth/authentik/protocol/fastapi-router/**` + `auth/authentik/contrib/fastapi-exceptions/` | 22 |
 | new: `auth/self-hosted/**` | `auth/self-hosted` (no `src/` source — new adapter) | 22 |
-| `src/secrets/**` (minus `infrastructure/adapters/inbound/http/**`) | `secrets/openbao` (ordinary) + `secrets/openbao/contrib/dishka/` | 22 |
-| `src/secrets/infrastructure/adapters/inbound/http/**` | `secrets/openbao/protocol/fastapi-router/**` + `secrets/openbao/contrib/fastapi-router/`, `secrets/openbao/contrib/fastapi-exceptions/` | 22 |
-| `src/shared/temporal/**` | `temporal/on` (ordinary) + `temporal/on/contrib/dishka/` | 23 |
+| `src/secrets/{domain,application}/**`, `infrastructure/adapters/outbound/openbao/**` (minus `provider.py`) | `secrets/openbao` (ordinary) | 22 |
+| `src/secrets/infrastructure/adapters/outbound/openbao/provider.py` | `secrets/openbao/protocol/dishka/` | 22 |
+| `src/secrets/infrastructure/adapters/inbound/http/**`, `src/secrets/infrastructure/provider.py` | `secrets/openbao/protocol/fastapi-router/**` + `secrets/openbao/contrib/fastapi-exceptions/` | 22 |
+| `src/shared/temporal/{__init__,temporal_settings}.py` | `temporal/on` (ordinary) | 23 |
+| `src/shared/temporal/provider.py` | `temporal/on/protocol/dishka/` | 23 |
 | `src/team/{domain,application}/**` | `entities/team` | 24 |
 | `src/team/infrastructure/**` (including its Authentik-specific outbound adapters) | `framework/fastapi/entity-inbound/team/**` | 24 |
 | every currently-empty `__init__.py` under `src/` | **nothing** — no longer ported; the pipeline derives every `__init__.py` from the rendered file set (Task 10, spec §14.4) | — |
@@ -2994,7 +3293,7 @@ git commit -m "Fix new/add-entity argument dispatch; add CLI-flags input mode"
 - Modify (move): `src/shared/exceptions.py` → `templates/core/default/src/shared/exceptions.py.tmpl` (verbatim — `InfrastructureError`)
 - Modify (move): `src/shared/enums.py` → `templates/core/default/src/shared/enums.py.tmpl`
 - Create: `templates/core/default/src/shared/auth_context.py.tmpl` (new — the structural `AuthContext` type, spec §14.3)
-- Create: `templates/core/default/fragment.env.tmpl`, `fragment.deps.toml.tmpl`, `fragment.dev-deps.toml.tmpl`, `fragment.readme-sections.md.tmpl`
+- Create: `templates/core/default/fragment.deps.toml.tmpl`, `fragment.dev-deps.toml.tmpl`, `fragment.readme-sections.md.tmpl` (no `fragment.env.tmpl` — see Step 5's note; those env vars are `framework/fastapi`-specific, contributed by Task 18 instead)
 - Populate: `internal/engine.SharedTemplateFiles`
 
 **Interfaces:**
@@ -3113,13 +3412,16 @@ class AuthContext(Protocol):
   "pytest-cov==6.0.0",
 ```
 
-```bash
-# templates/core/default/fragment.env.tmpl
-API_TITLE="{{.ProjectName}}"
-API_DEBUG=false
-API_ENVIRONMENT=local
-ORIGINS=http://localhost:3000
-```
+(No `fragment.env.tmpl` here — the env vars an earlier draft put here
+(`API_TITLE`/`API_DEBUG`/`API_ENVIRONMENT`/`ORIGINS`) are read only by
+`src/shared/web/api_settings.py`, which is `framework/fastapi`'s own
+ordinary content (Task 18), not `core`'s — `core` is active for every
+framework, including Django/Robyn, which never render `api_settings.py`
+at all. Round-6 critic Minor finding: shipping FastAPI-only env vars
+into every project's `.env.example` regardless of framework is the same
+"axis assumes another axis" shape as every other defect this plan
+chases, just for a config file instead of Python code. Task 18 Step 7
+contributes this fragment instead.)
 
 ```markdown
 # templates/core/default/fragment.readme-sections.md.tmpl
@@ -3142,7 +3444,7 @@ git commit -m "Add core axis: exceptions/enums moved verbatim, new AuthContext s
 **Files:**
 - Modify (move): `src/shared/web/**` (minus `routes/router.py`, `exception_handling/exception_map.py`), `src/shared/logging/**`, `src/shared/di/app_root_provider.py` → `templates/framework/fastapi/src/shared/{web,logging,di}/*.tmpl`
 - Move (as composition templates, not axis content): `src/shared/di/providers.py`, `src/shared/web/routes/router.py`, `src/shared/web/exception_handling/exception_map.py` → `templates/framework/fastapi/composition/{providers,router,exception_map}.py.tmpl`
-- Create: `templates/framework/fastapi/fragment.deps.toml.tmpl`
+- Create: `templates/framework/fastapi/fragment.{deps.toml,env}.tmpl`
 - Modify: `internal/engine/composition.go` — register FastAPI's composition templates via `RegisterCompositionTemplate` from an explicit, testable function (not a package-level panic)
 
 **Interfaces:**
@@ -3157,7 +3459,9 @@ git commit -m "Add core axis: exceptions/enums moved verbatim, new AuthContext s
   fragments, `DOMAIN_EXCEPTIONS_TO_STATUS_CODES` as their merge, and
   `INFRASTRUCTURE_EXCEPTIONS_TO_STATUS_CODES` also fed by
   `contrib/fastapi-exceptions`); `providers.py`'s `get_providers_list()`
-  fed by `contrib/dishka` fragments from every axis and entity.
+  fed by `protocol/dishka` fragments from db/auth/secrets/temporal (Tasks
+  19/22/23) and each entity's own `contrib`/`entity-inbound` `dishka`
+  fragments.
 
 - [ ] **Step 1: Move the non-composition bootstrap files — EXCEPT `bootstrap.py`, which is tenancy-specific despite living under `shared/web/` in the source tree (spec §15.2) and moves in Task 21 instead**
 
@@ -3307,9 +3611,20 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from src.shared.db.init_db import init_models
 {{end}}
 {{if .Tenancy}}
+import asyncio
+
 from src.shared.web.bootstrap import provision_tenant_zero
 {{end}}
 ```
+
+(`import asyncio` moves into this guard too, not just
+`from src.shared.web.bootstrap import provision_tenant_zero` — the live
+file's only use of `asyncio` is the `asyncio.create_task(…)` call below,
+also `.Tenancy`-guarded, so leaving the import unconditional would ship
+an unused import into every non-tenant project. Round-6 critic Minor
+finding: the same "guarded call, unguarded import" shape as round 5's
+`_temporal_settings` bug, just at the top level of this file instead of
+a module-level statement.)
 
 ```python
 @asynccontextmanager
@@ -3341,7 +3656,7 @@ repeat for `DB: "sqlalchemy-postgres", Tenancy: false` and assert
 an import/call-site guard mismatch immediately, far more cheaply than
 waiting for Task 25's full smoke boot.
 
-- [ ] **Step 7: Add the FastAPI deps fragment, register the composition templates, and verify**
+- [ ] **Step 7: Add the FastAPI deps/env fragments, register the composition templates, and verify**
 
 ```toml
 # templates/framework/fastapi/fragment.deps.toml.tmpl
@@ -3351,16 +3666,26 @@ waiting for Task 25's full smoke boot.
   "dishka>=1.10.1",
 ```
 
+```bash
+# templates/framework/fastapi/fragment.env.tmpl
+API_TITLE="{{.ProjectName}}"
+API_DEBUG=false
+API_ENVIRONMENT=local
+ORIGINS=http://localhost:3000
+```
+
+(Moved here from `core/default` — Task 17 Step 5's note — since only
+`src/shared/web/api_settings.py`, this axis's own ordinary content,
+reads these.)
+
+Registration happens against `templatesFS` at first use via
+`RegisterFastAPIComposition`, called from `cmd/generator`'s `main()` and
+from every test that exercises `Generate` with `framework=fastapi` —
+never from a bare package-level `func init()` or `var` initializer (that
+was the previous revision's panic-on-missing-embed defect):
+
 ```go
 // internal/engine/composition.go — add
-func init() {
-	// Registration happens against templates.FS at first use via
-	// RegisterFastAPIComposition, called from cmd/generator's main() and
-	// from every test that exercises Generate with framework=fastapi —
-	// never from a bare package-level var initializer (that was the
-	// previous revision's panic-on-missing-embed defect).
-}
-
 func RegisterFastAPIComposition(templatesFS fs.FS) error {
 	for filename, embeddedPath := range map[string]string{
 		"src/shared/di/providers.py":                          "framework/fastapi/composition/providers.py.tmpl",
@@ -3400,24 +3725,38 @@ git commit -m "Move FastAPI bootstrap into framework/fastapi; register compositi
 
 ---
 
-### Task 19: `db/sqlalchemy-postgres` axis + its shared `contrib/dishka` fragment
+### Task 19: `db/sqlalchemy-postgres` axis + its shared `protocol/dishka` provider and fragment
 
 **Files:**
-- Modify (move): `src/shared/db/**` → `templates/db/sqlalchemy-postgres/src/shared/db/*.tmpl`
+- Modify (move): `src/shared/db/**` (minus `provider.py`) → `templates/db/sqlalchemy-postgres/src/shared/db/*.tmpl`
+- Modify (move): `src/shared/db/provider.py` → `templates/db/sqlalchemy-postgres/protocol/dishka/src/shared/db/provider.py.tmpl` (spec §14.2/§15 — it imports `dishka` at module level, so it is framework-protocol-specific, not ordinary content; ordinary content renders for every framework including Django/Robyn, which never install `dishka` — round-6 critic Critical #1)
 - Create: `templates/db/sqlalchemy-postgres/fragment.{deps.toml,compose-services.yml,compose-volumes.yml,env}.tmpl`
-- Create: `templates/db/sqlalchemy-postgres/contrib/dishka/fragment.{di-import,di-provide}.py.tmpl`
+- Create: `templates/db/sqlalchemy-postgres/protocol/dishka/fragment.{di-import,di-provide}.py.tmpl`
 
 **Interfaces:** — this fragment pair is collected for **every** framework
 whose `compat.ProtocolsFor` includes `"dishka"` (FastAPI, Flask,
 Litestar) with **zero duplication** — the fix for the previous
-revision's `cp`-loop cloning (spec §14.1).
+revision's `cp`-loop cloning (spec §14.1). `provider.py` itself is a
+full file under `protocol/dishka/`, not `contrib/dishka/`, since it is
+not a merge fragment (nothing assembles it into a composition root) —
+it is the same "framework-specific full file, gated by protocol
+declaration" category `tenancy/on`'s `TenancyProvider` already uses
+under `protocol/fastapi-router/` (Task 21). No dedicated `dishka`
+dependency entry is needed here: `framework/fastapi`, `framework/flask`,
+and `framework/litestar` (Tasks 18/29/30) already contribute
+`"dishka>=1.10.1"` unconditionally from their own `fragment.deps.toml.tmpl`,
+and `provider.py` only ever renders when one of those three frameworks
+is active (the only frameworks declaring the `dishka` protocol) — so the
+dependency is always present exactly when the file that needs it exists.
 
-- [ ] **Step 1: Move and suffix**
+- [ ] **Step 1: Move and suffix — `provider.py` moves separately from the rest**
 
 ```bash
 mkdir -p templates/db/sqlalchemy-postgres/src/shared
 git mv src/shared/db templates/db/sqlalchemy-postgres/src/shared/db
-find templates/db/sqlalchemy-postgres/src/shared/db -type f -name '*.py' -exec bash -c 'git mv "$1" "$1.tmpl"' _ {} \;
+mkdir -p templates/db/sqlalchemy-postgres/protocol/dishka/src/shared/db
+git mv templates/db/sqlalchemy-postgres/src/shared/db/provider.py templates/db/sqlalchemy-postgres/protocol/dishka/src/shared/db/provider.py
+find templates/db/sqlalchemy-postgres/src templates/db/sqlalchemy-postgres/protocol -type f -name '*.py' -exec bash -c 'git mv "$1" "$1.tmpl"' _ {} \;
 ```
 
 - [ ] **Step 1a: Guard `init_models`'s tenancy-specific model import (spec §15.2/§16 — an import inside a function body is exactly as much a coupling as a module-level one, and this one is invisible to a pure `import src.shared.web.main` smoke check since it never executes at import time)**
@@ -3500,14 +3839,23 @@ POSTGRES_DB={{.ProjectName}}
 ```
 
 ```python
-# templates/db/sqlalchemy-postgres/contrib/dishka/fragment.di-import.py.tmpl
+# templates/db/sqlalchemy-postgres/protocol/dishka/fragment.di-import.py.tmpl
 from src.shared.db.provider import DbProvider
 ```
 
 ```python
-# templates/db/sqlalchemy-postgres/contrib/dishka/fragment.di-provide.py.tmpl
+# templates/db/sqlalchemy-postgres/protocol/dishka/fragment.di-provide.py.tmpl
         DbProvider(),
 ```
+
+(These two fragments live alongside `provider.py` under `protocol/dishka/`
+now, not `contrib/dishka/` — `CollectAxisContribution` (Task 9) already
+collects fragments found anywhere under `protocol/<protocol>/` the same
+way it collects `contrib/<protocol>/`'s, so this is a pure location
+change with no engine behavior difference. Keeping the DI-wiring
+fragments next to the file they wire, both gated by the same protocol
+declaration, avoids a split where the provider class and its own
+registration fragment could independently drift.)
 
 - [ ] **Step 3: Verify with a small render-check script, then commit**
 
@@ -3553,8 +3901,7 @@ git commit -m "Add the db/none no-op axis"
 - Modify (move): `src/tenancy/infrastructure/adapters/inbound/http/**` → `templates/tenancy/on/protocol/fastapi-router/src/tenancy/infrastructure/adapters/inbound/http/*.tmpl`
 - Modify (move): `src/tenancy/infrastructure/provider.py` → `templates/tenancy/on/protocol/fastapi-router/src/tenancy/infrastructure/provider.py.tmpl` (Dishka `Provider` class construction itself references the inbound-independent adapters, but the class is only meaningful where FastAPI/Dishka wiring exists in this iteration — see the Phase-5 scope boundary in Global Constraints; kept under `protocol/fastapi-router/` alongside the router rather than under `contrib/dishka/`, since Flask/Litestar do not get tenancy's HTTP routes at all in this revision and therefore have no use for tenancy's provider either)
 - Modify (move): `src/shared/web/bootstrap.py` → `templates/tenancy/on/protocol/fastapi-router/src/shared/web/bootstrap.py.tmpl` (spec §15.2 — tenancy-specific despite its source-tree location under `shared/web/`; Task 18 explicitly excludes this one file from its otherwise-wholesale move of `shared/web/`)
-- Modify (split): `src/tenancy/infrastructure/adapters/outbound/temporal/temporal_tenancy_adapter.py` → two files, `templates/tenancy/on/src/tenancy/infrastructure/adapters/outbound/temporal/temporal_tenancy_adapter.py.tmpl` (the real, `temporalio`-dependent `TemporalTenancyAdapter`) and `.../null_temporal_tenancy_adapter.py.tmpl` (`NullTemporalTenancyAdapter`, zero dependencies) — spec §15.3: one module exporting both meant importing either one pulled in `temporalio`
-- Create: `templates/tenancy/on/fragment.deps.toml.tmpl`
+- Modify (split): `src/tenancy/infrastructure/adapters/outbound/temporal/temporal_tenancy_adapter.py` → two files, `templates/tenancy/on/src/tenancy/infrastructure/adapters/outbound/temporal/temporal_tenancy_adapter.py.tmpl` (the real, `temporalio`-dependent `TemporalTenancyAdapter`, its entire body wrapped in `{{if .Temporal}}` — see Step 3) and `.../null_temporal_tenancy_adapter.py.tmpl` (`NullTemporalTenancyAdapter`, zero dependencies, unconditional) — spec §15.3: one module exporting both meant importing either one pulled in `temporalio`
 - Create: `templates/tenancy/on/contrib/fastapi-router/fragment.{route-import,route-include}.py.tmpl`
 - Create: `templates/tenancy/on/contrib/fastapi-exceptions/fragment.logical-exception-map-entry.py.tmpl`, `fragment.exception-import.py.tmpl`
 - Create: `templates/tenancy/off/.gitkeep`
@@ -3600,10 +3947,83 @@ with a **module-level** `from temporalio.client import Client`. Split it:
 
 ```python
 # templates/tenancy/on/src/tenancy/infrastructure/adapters/outbound/temporal/temporal_tenancy_adapter.py.tmpl
-# keep only: `import logging`, `from temporalio.client import Client`,
-# `logger = logging.getLogger(__name__)`, and the TemporalTenancyAdapter
-# class body — delete NullTemporalTenancyAdapter from this file entirely.
+{{if .Temporal}}
+import logging
+
+from temporalio.client import Client
+
+logger = logging.getLogger(__name__)
+
+
+class TemporalTenancyAdapter:
+    """
+    Реализация `ITemporalTenancyPort`.
+
+    Управляет Temporal namespace тенанта: создание при провижининге,
+    удаление при деструкции.
+    """
+
+    def __init__(self, client: Client) -> None:
+        self._client = client
+
+    async def provision_namespace(self, org_slug: str) -> None:
+        from google.protobuf.duration_pb2 import Duration
+        from temporalio.api.workflowservice.v1 import RegisterNamespaceRequest
+        from temporalio.service import RPCError
+
+        try:
+            await self._client.workflow_service.register_namespace(
+                RegisterNamespaceRequest(
+                    namespace=org_slug,
+                    workflow_execution_retention_period=Duration(seconds=86400 * 30),
+                )
+            )
+        except RPCError as exc:
+            msg = str(exc).lower()
+            if 'already registered' in msg or 'namespace already exists' in msg:
+                return
+            raise
+
+    async def delete_namespace(self, org_slug: str) -> None:
+        from temporalio.api.operatorservice.v1 import DeleteNamespaceRequest
+        from temporalio.service import RPCError
+
+        try:
+            await self._client.operator_service.delete_namespace(
+                DeleteNamespaceRequest(namespace=org_slug)
+            )
+        except (RPCError, Exception) as exc:
+            logger.warning(
+                'temporal_tenancy_namespace_delete_failed',
+                extra={'org': org_slug, 'error_message': str(exc)},
+            )
+{{end}}
 ```
+
+(**Wrap the entire file body in `{{if .Temporal}}…{{end}}`, not just the
+import** — round-6 architect review, B1/B2. `tenancy/on`'s ordinary
+content renders whenever `tenancy=true`, independent of `.Temporal`
+(`TestActiveAxes_TenancyOffTemporalOn`, Task 4), so a file kept as
+ordinary content with an always-present module-level `from
+temporalio.client import Client` needs `temporalio` installed even when
+`Temporal: false` — which is exactly the bug an earlier draft of this
+step tried to paper over by adding an unconditional `temporalio`
+dependency to `tenancy/on`'s own `fragment.deps.toml.tmpl` (removed
+below). That "fix" made this same step's own render-time assertion
+(further down) fail on the exact configuration it is written for:
+`Tenancy: true, Temporal: false` would still render a file containing
+`temporalio`, `from temporalio.client import Client` — the assertion
+and the file it inspects were edited independently and stopped agreeing.
+Wrapping the whole body instead means the rendered file is empty
+whitespace when `Temporal: false` — a valid, `import`-safe, zero-dependency
+Python module — so the file, the assertion, and the dependency
+manifest are all consistent for the same reason: nothing in this file
+exists (semantically) unless `.Temporal` is true. This is the general
+form of the fix, not a one-off: a file whose only content is entirely
+gated on a *different* axis's flag renders as ordinary content of the
+axis that ships it, wrapped whole in that flag's `{{if}}`, rather than
+the axis manufacturing a fake dependency to paper over the file always
+existing.)
 
 ```python
 # templates/tenancy/on/src/tenancy/infrastructure/adapters/outbound/temporal/null_temporal_tenancy_adapter.py.tmpl
@@ -3650,7 +4070,6 @@ comment, and the class-body conditional together:
 
 ```python
 {{if .Temporal}}
-from src.shared.temporal.temporal_settings import get_temporal_settings
 from src.tenancy.infrastructure.adapters.outbound.temporal.temporal_tenancy_adapter import (
     TemporalTenancyAdapter,
 )
@@ -3705,30 +4124,21 @@ substring of `temporalio`.
 
 - [ ] **Step 4: Write the deps and dishka fragments**
 
-```toml
-# templates/tenancy/on/fragment.deps.toml.tmpl
-  "PyJWT[crypto]==2.10.1",
-  "temporalio==1.7.1",
-```
-
-(`temporalio` is contributed here **unconditionally** — not only via
-`temporal/on`'s own `fragment.deps.toml.tmpl`, Task 23 — because
-`temporal_tenancy_adapter.py.tmpl` (Step 3 above) is `tenancy/on`'s own
-ordinary content and is rendered whenever `tenancy=true`, independent of
-the `Temporal` flag: `TestActiveAxes_TenancyOffTemporalOn` (Task 4)
-already establishes that `Temporal` is an independent axis, not implied
-by or implying `Tenancy`. Its module-level `from temporalio.client
-import Client` needs `temporalio` installed even when `Temporal: false`
-picks the null adapter at the DI-registration level, since the real
-adapter's module still exists in the tree and Task 25 Step 1's
-module-import smoke check imports every rendered module regardless of
-which branch of `{{if .Temporal}}` the DI provider took. When both
-`tenancy=true` and `temporal=true`, `temporal/on`'s fragment contributes
-the same pinned version string a second time — a harmless duplicate
-array entry in `pyproject.toml`'s `dependencies = [...]` list, not a
-version conflict, since both fragments pin the identical `1.7.1`; no
-dedup step exists in this plan's fragment-collection mechanism, and
-adding one is out of scope for a plan already at its size limit.)
+`tenancy/on` contributes no deps of its own beyond what `PyJWT` would
+have covered — and it doesn't need `PyJWT` either. Grepping the live
+tree shows `jwt` is imported only from `src/shared/auth/client.py` and
+`src/shared/auth/http/dependencies.py`, both `auth/authentik` content
+(Task 22), and the tenancy biconditional (spec §16) makes `tenancy=true`
+and `auth=authentik` always co-active, so `auth/authentik`'s own
+`fragment.deps.toml.tmpl` already covers it. `templates/tenancy/on/fragment.deps.toml.tmpl`
+is therefore not needed at all — remove it from the Files list above; do
+not create it. `temporalio` is **not** contributed here either, unlike an
+earlier draft of this step: after Step 3's fix, `temporal_tenancy_adapter.py.tmpl`
+renders as empty whitespace whenever `Temporal: false`, so the only file
+that needs `temporalio` only exists (non-trivially) when `temporal/on`'s
+own `fragment.deps.toml.tmpl` (Task 23) already contributes it — no
+duplicate, no unconditional install of `grpc`/`protobuf` into a project
+that never uses Temporal.
 
 - [ ] **Step 5: Write the FastAPI-router contribution fragments**
 
@@ -3800,38 +4210,53 @@ git commit -m "Split tenancy into ordinary content + fastapi-router protocol sub
 ### Task 22: `auth/authentik`, `auth/self-hosted`, `secrets/openbao`, `secrets/none` — split by real coupling, verified against the live provider files
 
 **Files:**
-- Modify (move): `src/shared/authentik/**` → `templates/auth/authentik/src/shared/authentik/*.tmpl` (ordinary — no FastAPI import in this tree)
+- Modify (move): `src/shared/authentik/**` (minus `provider.py`) → `templates/auth/authentik/src/shared/authentik/*.tmpl` (ordinary — no FastAPI import in this tree)
+- Modify (move): `src/shared/authentik/provider.py` → `templates/auth/authentik/protocol/dishka/src/shared/authentik/provider.py.tmpl` (imports `dishka` at module level — ordinary content renders for every framework including Django/Robyn, which never install `dishka`; round-6 critic Critical #1, same class as Task 19's `DbProvider` carve-out)
 - Modify (move): `src/shared/auth/client.py`, `exceptions.py`, `provider.py` → `templates/auth/authentik/src/shared/auth/{client,exceptions,provider}.py.tmpl` (ordinary — `AuthProvider` imports `RequestAuthenticator`/`FlowChallengePresenter`/`TokenPresenter`, all of which live under `auth/http/**`, so those three names move together into the protocol subtree in the next step, and `AuthProvider` moves there too, matching the tenancy/secrets pattern of "provider follows its framework-coupled dependencies")
 - Modify (move): `src/shared/auth/http/**` → `templates/auth/authentik/protocol/fastapi-router/src/shared/auth/http/*.tmpl`
 - Modify (move): `src/shared/auth/provider.py` → `templates/auth/authentik/protocol/fastapi-router/src/shared/auth/provider.py.tmpl` (moved here, not to ordinary content — see above)
 - Create: `templates/auth/authentik/fragment.{deps.toml,env,compose-services.yml}.tmpl`
-- Create: `templates/auth/authentik/contrib/dishka/fragment.{di-import,di-provide}.py.tmpl` (for `AuthentikProvider` only — verified free of FastAPI imports)
+- Create: `templates/auth/authentik/protocol/dishka/fragment.{di-import,di-provide}.py.tmpl` (for `AuthentikProvider` only — verified free of FastAPI imports, but not free of the `dishka` import)
 - Create: `templates/auth/authentik/protocol/fastapi-router/fragment.{di-import,di-provide,route-import,route-include}.py.tmpl` (for `AuthProvider` and the auth router)
 - Create: `templates/auth/self-hosted/src/shared/auth/{self_hosted_context,self_hosted_settings}.py.tmpl` (new adapter, framework-agnostic) and `templates/auth/self-hosted/protocol/fastapi-router/src/shared/auth/http/dependencies.py.tmpl` (imports `fastapi` directly, so it is protocol-scoped, not ordinary content)
-- Modify (move): `src/secrets/{domain,application}/**`, `infrastructure/adapters/outbound/openbao/**` → `templates/secrets/openbao/src/secrets/{domain,application,infrastructure/adapters/outbound/openbao}/*.tmpl` (ordinary — `OpenBAOProvider` verified free of FastAPI imports)
+- Modify (move): `src/secrets/{domain,application}/**` → `templates/secrets/openbao/src/secrets/{domain,application}/*.tmpl` (ordinary)
+- Modify (move): `src/secrets/infrastructure/adapters/outbound/openbao/provider.py` → `templates/secrets/openbao/protocol/dishka/src/secrets/infrastructure/adapters/outbound/openbao/provider.py.tmpl` (`OpenBAOProvider` imports `dishka` at module level — same carve-out as `DbProvider`/`AuthentikProvider` above)
+- Modify (move): `src/secrets/infrastructure/adapters/outbound/openbao/**` (minus `provider.py`) → `templates/secrets/openbao/src/secrets/infrastructure/adapters/outbound/openbao/*.tmpl` (ordinary — verified free of FastAPI/dishka imports)
 - Modify (move): `src/secrets/infrastructure/provider.py`, `infrastructure/adapters/inbound/http/**` → `templates/secrets/openbao/protocol/fastapi-router/src/secrets/{infrastructure/provider.py,infrastructure/adapters/inbound/http/**}.tmpl` (`SecretProvider` imports its own HTTP presenters, so it moves with them, same reasoning as `AuthProvider`/tenancy's provider)
 - Create: `templates/secrets/openbao/fragment.{deps.toml,env,compose-services.yml,compose-volumes.yml}.tmpl`
-- Create: `templates/secrets/openbao/contrib/dishka/fragment.{di-import,di-provide}.py.tmpl` (for `OpenBAOProvider` only)
-- Create: `templates/secrets/openbao/protocol/fastapi-router/fragment.{di-import,di-provide,route-import,route-include,exception-import,infrastructure-exception-map-entry}.py.tmpl` (for `SecretProvider`, the secrets router, and OpenBao's own three exceptions only — `OpenBaoError`/`OpenBaoSecretNotFoundError`/`OpenBaoPermissionDeniedError`)
+- Create: `templates/secrets/openbao/protocol/dishka/fragment.{di-import,di-provide}.py.tmpl` (for `OpenBAOProvider` only)
+- Create: `templates/secrets/openbao/protocol/fastapi-router/fragment.{di-import,di-provide,route-import,route-include}.py.tmpl` (for `SecretProvider` and the secrets router)
+- Create: `templates/secrets/openbao/contrib/fastapi-exceptions/fragment.{exception-import,infrastructure-exception-map-entry}.py.tmpl` (for OpenBao's own three exceptions — `OpenBaoError`/`OpenBaoSecretNotFoundError`/`OpenBaoPermissionDeniedError` — an exception-map contribution is a fragment for the `fastapi-exceptions` protocol specifically, not a `fastapi-router` file, so it belongs in `contrib/fastapi-exceptions/` the same as `auth/authentik`'s pair below, not `protocol/fastapi-router/`; both protocols happen to be declared together by every framework in this revision, which is exactly why an earlier draft of this task placed it under the wrong one without anything failing)
 - Create: `templates/auth/authentik/contrib/fastapi-exceptions/fragment.{exception-import,infrastructure-exception-map-entry}.py.tmpl` (for `AuthError`/`AuthentikUnavailableError` — the real `exception_map.py` lists these alongside OpenBao's, but they belong to the `auth` axis, not `secrets`; verified against `src/shared/auth/exceptions.py` and `src/shared/authentik/exceptions.py`)
 - Create: `templates/secrets/none/.gitkeep`
 
-**Interfaces:** the split point in every case is verified, not assumed:
-`AuthentikProvider` and `OpenBAOProvider` (outbound-only) go to
-`contrib/dishka/` and are shared automatically by Flask/Litestar;
+**Interfaces:** the split point in every case is verified, not assumed —
+and now split three ways, not two, per round-6 critic Critical #1:
+`AuthentikProvider` and `OpenBAOProvider` (outbound-only, but still
+`dishka`-importing) go to `protocol/dishka/` and render only for
+FastAPI/Flask/Litestar, same as `db/sqlalchemy-postgres`'s `DbProvider`
+(Task 19) — **not** `contrib/dishka/` as an earlier draft of this task
+had them, and **not** ordinary content either, since ordinary content
+would still ship a `dishka`-importing module into Django/Robyn projects
+that never install `dishka`. No dedicated dependency fragment is needed
+for the same reason as Task 19: `dishka>=1.10.1` is already contributed
+unconditionally by every framework that declares the `dishka` protocol.
 `AuthProvider` and `SecretProvider` (both import their own inbound
-HTTP presenters) go to `protocol/fastapi-router/` alongside the
-routes/presenters they depend on, and are **not** available to
-Flask/Litestar in this revision — consistent with this revision's stated
-scope boundary (Global Constraints), and the reason a Flask/Litestar
-project still gets full DB/Auth-verification/Secrets-storage DI wiring
-(the outbound halves) but not tenancy/secrets/auth's own HTTP endpoints.
+HTTP presenters, on top of `dishka`) go to `protocol/fastapi-router/`
+alongside the routes/presenters they depend on, and are **not** available
+to Flask/Litestar in this revision — consistent with this revision's
+stated scope boundary (Global Constraints), and the reason a
+Flask/Litestar project still gets full DB/Auth-verification/
+Secrets-storage DI wiring (the outbound halves) but not
+tenancy/secrets/auth's own HTTP endpoints.
 
-- [ ] **Step 1: Move the Authentik client/models (ordinary, no FastAPI coupling)**
+- [ ] **Step 1: Move the Authentik client/models (ordinary, no FastAPI coupling) — `provider.py` carved out separately**
 
 ```bash
 mkdir -p templates/auth/authentik/src/shared
 git mv src/shared/authentik templates/auth/authentik/src/shared/authentik
+mkdir -p templates/auth/authentik/protocol/dishka/src/shared/authentik
+git mv templates/auth/authentik/src/shared/authentik/provider.py templates/auth/authentik/protocol/dishka/src/shared/authentik/provider.py
 mkdir -p templates/auth/authentik/src/shared/auth
 git mv src/shared/auth/client.py templates/auth/authentik/src/shared/auth/client.py
 git mv src/shared/auth/exceptions.py templates/auth/authentik/src/shared/auth/exceptions.py
@@ -3948,12 +4373,12 @@ AUTHENTIK_FLOW_SLUG=default-authentication-flow
 ```
 
 ```python
-# templates/auth/authentik/contrib/dishka/fragment.di-import.py.tmpl
+# templates/auth/authentik/protocol/dishka/fragment.di-import.py.tmpl
 from src.shared.authentik.provider import AuthentikProvider
 ```
 
 ```python
-# templates/auth/authentik/contrib/dishka/fragment.di-provide.py.tmpl
+# templates/auth/authentik/protocol/dishka/fragment.di-provide.py.tmpl
         AuthentikProvider(),
 ```
 
@@ -3987,13 +4412,16 @@ v1_router.include_router(auth_router)
 AUTH_SECRET_KEY=change-me-long-random
 ```
 
-- [ ] **Step 5: Move secrets, split the same way**
+- [ ] **Step 5: Move secrets, split three ways — outbound-ordinary / outbound-provider (dishka) / inbound-provider (fastapi-router)**
 
 ```bash
 mkdir -p templates/secrets/openbao/src/secrets/infrastructure/adapters/outbound
 git mv src/secrets/domain templates/secrets/openbao/src/secrets/domain
 git mv src/secrets/application templates/secrets/openbao/src/secrets/application
 git mv src/secrets/infrastructure/adapters/outbound/openbao templates/secrets/openbao/src/secrets/infrastructure/adapters/outbound/openbao
+
+mkdir -p templates/secrets/openbao/protocol/dishka/src/secrets/infrastructure/adapters/outbound/openbao
+git mv templates/secrets/openbao/src/secrets/infrastructure/adapters/outbound/openbao/provider.py templates/secrets/openbao/protocol/dishka/src/secrets/infrastructure/adapters/outbound/openbao/provider.py
 
 mkdir -p templates/secrets/openbao/protocol/fastapi-router/src/secrets/infrastructure
 git mv src/secrets/infrastructure/provider.py templates/secrets/openbao/protocol/fastapi-router/src/secrets/infrastructure/provider.py
@@ -4008,7 +4436,13 @@ mkdir -p templates/secrets/none && touch templates/secrets/none/.gitkeep
 ```toml
 # templates/secrets/openbao/fragment.deps.toml.tmpl
   "hvac==2.3.0",
+  "requests>=2.32",
 ```
+
+(`error_translation.py` imports `requests.exceptions` directly, not just
+through `hvac`'s own transitive dependency on it — pin it explicitly
+rather than relying on whatever version `hvac==2.3.0` happens to pull
+in, matching how the original `pyproject.toml` already listed both.)
 
 ```yaml
 # templates/secrets/openbao/fragment.compose-services.yml.tmpl
@@ -4037,12 +4471,12 @@ OPENBAO_TOKEN=dev-root-token
 ```
 
 ```python
-# templates/secrets/openbao/contrib/dishka/fragment.di-import.py.tmpl
+# templates/secrets/openbao/protocol/dishka/fragment.di-import.py.tmpl
 from src.secrets.infrastructure.adapters.outbound.openbao.provider import OpenBAOProvider
 ```
 
 ```python
-# templates/secrets/openbao/contrib/dishka/fragment.di-provide.py.tmpl
+# templates/secrets/openbao/protocol/dishka/fragment.di-provide.py.tmpl
         OpenBAOProvider(),
 ```
 
@@ -4067,7 +4501,7 @@ v1_router.include_router(secrets_router)
 ```
 
 ```python
-# templates/secrets/openbao/protocol/fastapi-router/fragment.exception-import.py.tmpl
+# templates/secrets/openbao/contrib/fastapi-exceptions/fragment.exception-import.py.tmpl
 from src.secrets.infrastructure.adapters.outbound.openbao.exceptions import (
     OpenBaoError,
     OpenBaoPermissionDeniedError,
@@ -4076,7 +4510,7 @@ from src.secrets.infrastructure.adapters.outbound.openbao.exceptions import (
 ```
 
 ```python
-# templates/secrets/openbao/protocol/fastapi-router/fragment.infrastructure-exception-map-entry.py.tmpl
+# templates/secrets/openbao/contrib/fastapi-exceptions/fragment.infrastructure-exception-map-entry.py.tmpl
     OpenBaoError: status.HTTP_503_SERVICE_UNAVAILABLE,
     OpenBaoSecretNotFoundError: status.HTTP_404_NOT_FOUND,
     OpenBaoPermissionDeniedError: status.HTTP_403_FORBIDDEN,
@@ -4134,17 +4568,21 @@ git commit -m "Split auth/secrets by verified FastAPI coupling; add self-hosted 
 ### Task 23: `temporal/on`/`temporal/off` — real ported code, shared dishka fragment
 
 **Files:**
-- Modify (move): `src/shared/temporal/**` → `templates/temporal/on/src/shared/temporal/*.tmpl`
+- Modify (move): `src/shared/temporal/{__init__,temporal_settings}.py` → `templates/temporal/on/src/shared/temporal/*.tmpl` (ordinary — no `dishka` import)
+- Modify (move): `src/shared/temporal/provider.py` → `templates/temporal/on/protocol/dishka/src/shared/temporal/provider.py.tmpl` (`TemporalProvider` imports `dishka` at module level — same carve-out as `DbProvider`/`AuthentikProvider`/`OpenBAOProvider`, round-6 critic Critical #1; `temporal/on` can be active with `framework=django`/`robyn` per `TestActiveAxes_TenancyOffTemporalOn`, Task 4, so this file cannot be ordinary content)
 - Create: `templates/temporal/on/fragment.{deps.toml,env}.tmpl`
-- Create: `templates/temporal/on/contrib/dishka/fragment.{di-import,di-provide}.py.tmpl`
+- Create: `templates/temporal/on/protocol/dishka/fragment.{di-import,di-provide}.py.tmpl`
 - Create: `templates/temporal/off/.gitkeep`
 
 - [ ] **Step 1: Move, write fragments, verify, commit**
 
 ```bash
-mkdir -p templates/temporal/on/src/shared
-git mv src/shared/temporal templates/temporal/on/src/shared/temporal
-find templates/temporal/on/src -type f -name '*.py' -exec bash -c 'git mv "$1" "$1.tmpl"' _ {} \;
+mkdir -p templates/temporal/on/src/shared/temporal
+git mv src/shared/temporal/__init__.py templates/temporal/on/src/shared/temporal/__init__.py
+git mv src/shared/temporal/temporal_settings.py templates/temporal/on/src/shared/temporal/temporal_settings.py
+mkdir -p templates/temporal/on/protocol/dishka/src/shared/temporal
+git mv src/shared/temporal/provider.py templates/temporal/on/protocol/dishka/src/shared/temporal/provider.py
+find templates/temporal/on -type f -name '*.py' -exec bash -c 'git mv "$1" "$1.tmpl"' _ {} \;
 mkdir -p templates/temporal/off && touch templates/temporal/off/.gitkeep
 ```
 
@@ -4161,14 +4599,20 @@ TEMPORAL_NAMESPACE=default
 ```
 
 ```python
-# templates/temporal/on/contrib/dishka/fragment.di-import.py.tmpl
+# templates/temporal/on/protocol/dishka/fragment.di-import.py.tmpl
 from src.shared.temporal.provider import TemporalProvider
 ```
 
 ```python
-# templates/temporal/on/contrib/dishka/fragment.di-provide.py.tmpl
+# templates/temporal/on/protocol/dishka/fragment.di-provide.py.tmpl
         TemporalProvider(),
 ```
+
+(No dedicated `dishka` dependency fragment is needed here either, same
+reasoning as Task 19/22: `provider.py` only renders when the active
+framework declares the `dishka` protocol, and every framework that does
+— fastapi/flask/litestar — already contributes `dishka>=1.10.1`
+unconditionally from its own `fragment.deps.toml.tmpl`.)
 
 ```bash
 go test ./...
@@ -4287,11 +4731,15 @@ the third review round found:
    `if err := compat.ValidateEntities(entities, *tenancy, *auth, *framework); err != nil { return engine.BuildContext{}, "", err }`
    (after `entities` is parsed from `*entitiesCSV`).
 2. `wizard.LoadConfig` (Task 12) — add the same call using `cfg.Entities, cfg.Tenancy, cfg.AuthAdapter, cfg.Framework`.
-3. `wizard.RunInteractive` (Task 14) — no explicit call needed; the
-   question is suppressed by construction (Task 14's `if tenancy && auth == "authentik" && framework == "fastapi"` guard), which is the
-   stronger fix per spec §10 — but add the call anyway as a defense-in-depth
-   assertion in case a future edit adds another entity with different
-   suppression logic that gets it wrong.
+3. `wizard.RunInteractive` (Task 14) — the question is already suppressed
+   by construction (Task 14's `if tenancy && auth == "authentik" && framework == "fastapi"`
+   guard), which is the stronger fix per spec §10, so this call is
+   defense-in-depth rather than load-bearing. Add it now, in this task,
+   not in Task 14 (which predates `ValidateEntities` and cannot compile
+   against it) — immediately before `RunInteractive`'s existing
+   `compat.ValidateTenancyConsistency` call, in case a future edit adds
+   another entity with different suppression logic that gets it wrong:
+   `if err := compat.ValidateEntities(bc.Entities, bc.Tenancy, bc.AuthAdapter, bc.Framework); err != nil { return engine.BuildContext{}, "", err }`.
 4. `engine.Generate` (Task 10) — alongside its existing
    `compat.ValidateTenancyConsistency` call, add
    `if err := compat.ValidateEntities(bc.Entities, bc.Tenancy, bc.AuthAdapter, bc.Framework); err != nil { return err }`.
@@ -4508,12 +4956,31 @@ never imports a concrete context class.)
 Add `"io/fs"` and `"strings"` to `internal/wizard/addentity_test.go`'s
 import block (alongside the existing `"os"`, `"path/filepath"`, etc. from
 Task 27 Step 1) — both are new imports this test needs that no earlier
-test in the file uses:
+test in the file uses.
+
+Round-6 critic Critical #4 found two bugs in an earlier draft of this
+exact test: it called `engine.Generate(templates.FS, bc, target)` with
+`target := t.TempDir()` — but `t.TempDir()` creates the directory, and
+`Generate` (Task 10) opens with `if _, err := os.Stat(targetDir); err ==
+nil { return fmt.Errorf("target directory %s already exists", …) }`,
+which `TestGenerate_TargetAlreadyExists_Errors` (Task 10) asserts
+directly. The test as drafted could never get past its own first
+`Generate` call. It also never called `RegisterFastAPIComposition`,
+unlike every other test in this file that exercises `Generate`/`AddEntity`
+— since `CompositionTemplateFiles` is a package-level global, the test's
+outcome would have silently depended on Go's test execution order within
+the package (passing vacuously, producing no `providers.py` at all, if
+some other test happened to run first and register it). Both are fixed
+below: `target` is a not-yet-existing subdirectory of a fresh temp dir,
+and `RegisterFastAPIComposition` is the test's first statement.
 
 ```go
 // internal/wizard/addentity_test.go — add
 func TestAddEntity_UseCaseScaffold_NonTenantProjectHasNoTenantContext(t *testing.T) {
-	target := t.TempDir()
+	if err := engine.RegisterFastAPIComposition(templates.FS); err != nil {
+		t.Fatalf("RegisterFastAPIComposition: %v", err)
+	}
+	target := filepath.Join(t.TempDir(), "demo")
 	bc := engine.BuildContext{
 		ProjectName: "demo", Framework: "fastapi", DB: "sqlalchemy-postgres",
 		AuthAdapter: "self-hosted", SecretsAdapter: "none", Layout: "feature-first",
@@ -4553,13 +5020,34 @@ the `TenantContext` substring check catches exactly what a real `python
 after it — this test must be added in the same commit as the Step 6/7
 fix, not deferred, since the fix and its regression test belong together.
 
-- [ ] **Step 9: Run the full engine test suite, then commit**
+- [ ] **Step 9: Remove the now-fully-ported `src/` tree and the retired standalone generator script, run the full engine test suite, then commit**
+
+By this point every real `src/**` file this plan ports has moved into
+`templates/**` across Tasks 17-24 — what's left in `src/` is empty
+`__init__.py` stubs (spec §14.4 derives these, so they are never ported)
+and empty directories `git mv` left behind. Round-6 critic Minor finding:
+an earlier draft of this plan never removed them, so the repository would
+carry a dead, misleading `src/` tree alongside `templates/` indefinitely.
+Per spec §4/§8, `generator/new_context.py` (the standalone script this
+whole plan replaces) is retired here too:
+
+```bash
+find src -type f | grep -v '__init__.py$' && echo "STOP: non-__init__.py files remain in src/ — a Tasks 17-24 port was missed, do not delete" && exit 1
+git rm -r src generator/new_context.py
+```
+
+(The `find`/`grep` guard is deliberate: if it prints anything, some file
+was never ported to `templates/` and deleting `src/` now would lose it —
+fix the missing port instead of deleting.)
 
 ```bash
 go test ./...
 git add templates/entities templates/framework/fastapi/entity-inbound internal/compat/compat.go internal/compat/compat_test.go internal/wizard internal/engine/pipeline.go
-git commit -m "Add team demo entity with enforced tenancy+authentik requirement; revert DomainError import to the correct module; add adapter-agnostic use-case scaffold"
+git commit -m "Add team demo entity with enforced tenancy+authentik requirement; revert DomainError import to the correct module; add adapter-agnostic use-case scaffold; remove the now-fully-ported src/ tree and retire generator/new_context.py"
 ```
+
+(`git rm -r src generator/new_context.py` above already stages the
+deletions — nothing further to `git add` for them.)
 
 ---
 
@@ -4625,7 +5113,9 @@ import sys
 import src
 
 failures = []
-for module_info in pkgutil.walk_packages(src.__path__, prefix='src.'):
+for module_info in pkgutil.walk_packages(
+    src.__path__, prefix='src.', onerror=lambda name: failures.append(f'{name}: package import failed')
+):
     try:
         importlib.import_module(module_info.name)
     except Exception as exc:  # noqa: BLE001 - report every failure, don't stop at the first
@@ -4648,7 +5138,15 @@ select at generation time, such as the real Temporal adapter module
 when `Temporal: false` picks the null adapter instead. `importlib.import_module`
 only executes module-level code, never calls any function, so this stays
 a pure import-time check with no I/O side effects — safe to run without
-any of `docker-compose.yml`'s services up.)
+any of `docker-compose.yml`'s services up. The `onerror` callback matters
+here specifically: without one, `pkgutil.walk_packages` silently drops
+any *package* (not module) it fails to import from its iteration —
+recursing into `src/tenancy/` at all requires importing
+`src/tenancy/__init__.py` first, so a broken `__init__.py` anywhere would
+hide that entire subtree's modules from this check instead of failing
+it. Every `__init__.py` this plan generates is empty, so the risk is
+currently latent, but the callback costs nothing and closes it for any
+future entity or axis that puts real code in one.)
 
 ```bash
 chmod +x scripts/smoke_check.sh
@@ -4838,6 +5336,12 @@ git commit -m "Add symmetric golden-file tests for both layouts of the reference
 - Modify: `cmd/generator/main.go`
 - Test: `internal/wizard/addentity_test.go`
 
+This task consumes `engine.DeriveInitFiles`, which Task 10 already
+exports (extracted there from `Generate`'s inline derivation
+specifically so this task could reuse it — round-6 critic Major #6: an
+earlier draft of this task never derived `__init__.py` for a freshly
+scaffolded entity's directories at all, unlike `Generate`).
+
 **Interfaces:**
 - Produces: `wizard.AddEntity(templatesFS fs.FS, projectDir, entityName string, opts AddEntityOptions) error` where `AddEntityOptions{Force bool; UseCase string}`.
 
@@ -4945,6 +5449,30 @@ func TestAddEntity_HandEditedCompositionRoot_IsNotOverwritten(t *testing.T) {
 	}
 }
 
+func TestAddEntity_DerivesInitFilesForNewDirectories(t *testing.T) {
+	if err := engine.RegisterFastAPIComposition(templates.FS); err != nil {
+		t.Fatalf("RegisterFastAPIComposition: %v", err)
+	}
+	projectDir := filepath.Join(t.TempDir(), "acme")
+	bc := engine.BuildContext{
+		ProjectName: "acme", Framework: "fastapi", DB: "sqlalchemy-postgres",
+		Tenancy: true, Layout: "feature-first", AuthAdapter: "authentik", SecretsAdapter: "openbao",
+	}
+	if err := engine.Generate(templates.FS, bc, projectDir); err != nil {
+		t.Fatalf("Generate error: %v", err)
+	}
+
+	if err := AddEntity(templates.FS, projectDir, "billing", AddEntityOptions{}); err != nil {
+		t.Fatalf("AddEntity error: %v", err)
+	}
+
+	for _, rel := range []string{"src/billing/__init__.py", "src/billing/domain/__init__.py"} {
+		if _, err := os.Stat(filepath.Join(projectDir, rel)); err != nil {
+			t.Errorf("expected %s to exist after AddEntity, got: %v", rel, err)
+		}
+	}
+}
+
 func contains(s, sub string) bool {
 	return len(s) >= len(sub) && (func() bool {
 		for i := 0; i+len(sub) <= len(s); i++ {
@@ -5027,7 +5555,13 @@ func AddEntity(templatesFS fs.FS, projectDir, entityName string, opts AddEntityO
 	if err != nil {
 		return fmt.Errorf("rendering framework entity scaffold: %w", err)
 	}
-	if err := writeScaffoldFiles(projectDir, append(domainFiles, inboundFiles...), opts.Force); err != nil {
+	scaffoldFiles := append(domainFiles, inboundFiles...)
+	existingInit, err := existingInitFiles(projectDir)
+	if err != nil {
+		return fmt.Errorf("scanning existing __init__.py files: %w", err)
+	}
+	scaffoldFiles = append(scaffoldFiles, engine.DeriveInitFiles(existingInit, scaffoldFiles)...)
+	if err := writeScaffoldFiles(projectDir, scaffoldFiles, opts.Force); err != nil {
 		return err
 	}
 
@@ -5043,7 +5577,20 @@ func AddEntity(templatesFS fs.FS, projectDir, entityName string, opts AddEntityO
 		if err != nil {
 			return fmt.Errorf("rendering framework use-case scaffold: %w", err)
 		}
-		if err := writeScaffoldFiles(projectDir, append(ucDomainFiles, ucInboundFiles...), opts.Force); err != nil {
+		ucFiles := append(ucDomainFiles, ucInboundFiles...)
+		// Re-scan rather than reuse existingInit from above: Step 1 just
+		// wrote src/<entity>/__init__.py (and its layer subdirectories'),
+		// so the use-case's own new leaf directories
+		// (application/<use_case>/, infrastructure/<use_case>/) need
+		// their own __init__.py too, and re-scanning is the simplest way
+		// to see what Step 1 actually wrote on disk (writeScaffoldFiles
+		// may have skipped some files under --force=false).
+		existingInit, err = existingInitFiles(projectDir)
+		if err != nil {
+			return fmt.Errorf("scanning existing __init__.py files: %w", err)
+		}
+		ucFiles = append(ucFiles, engine.DeriveInitFiles(existingInit, ucFiles)...)
+		if err := writeScaffoldFiles(projectDir, ucFiles, opts.Force); err != nil {
 			return err
 		}
 	}
@@ -5148,6 +5695,37 @@ func regenerateCompositionRoots(templatesFS fs.FS, projectDir string, bc engine.
 	return nil
 }
 
+// existingInitFiles scans projectDir/src for __init__.py files already on
+// disk, keyed by path relative to projectDir (e.g. "src/billing/__init__.py"),
+// so engine.DeriveInitFiles can tell an already-generated project's
+// existing packages from the ones a freshly-scaffolded entity introduces.
+// Only presence is recorded — nil values, since DeriveInitFiles checks
+// key existence only.
+func existingInitFiles(projectDir string) (map[string][]byte, error) {
+	existing := map[string][]byte{}
+	srcDir := filepath.Join(projectDir, "src")
+	err := filepath.WalkDir(srcDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && d.Name() == "__init__.py" {
+			rel, relErr := filepath.Rel(projectDir, path)
+			if relErr != nil {
+				return relErr
+			}
+			existing[filepath.ToSlash(rel)] = nil
+		}
+		return nil
+	})
+	if err != nil {
+		if os.IsNotExist(err) {
+			return existing, nil
+		}
+		return nil, err
+	}
+	return existing, nil
+}
+
 func writeScaffoldFiles(projectDir string, files []engine.RenderedFile, force bool) error {
 	for _, f := range files {
 		full := filepath.Join(projectDir, f.RelPath)
@@ -5181,6 +5759,11 @@ func containsStr(xs []string, x string) bool {
 ```bash
 go test ./internal/wizard/...
 ```
+
+Add `"flag"` to `cmd/generator/main.go`'s import block (Task 15 Step 4
+has `"fmt"`, `"io"`, `"os"`, and the two internal packages, but no
+`"flag"` — the stub `runAddEntity` this task replaces never needed it;
+round-6 critic Minor #5):
 
 ```go
 // cmd/generator/main.go — replace runAddEntity
@@ -5279,17 +5862,16 @@ git commit -m "Add end-to-end regression test for generate-then-add-entity"
 > (empty = all) and sets `team`'s to `["fastapi"]`, enforced by the same
 > `compat.ValidateEntities` call already wired into all four input modes.
 
-### Task 29: `framework/flask` — inherits `contrib/dishka` automatically; entity route restricted to FastAPI for now
+### Task 29: `framework/flask` — inherits `protocol/dishka` automatically; entity route restricted to FastAPI for now
 
 **Files:**
-- Modify: `internal/compat/compat.go` — add `SupportedFrameworks` to `EntityRequirement`; set `team`'s to `["fastapi"]`; extend `ValidateEntities`
 - Create: `templates/framework/flask/src/shared/web/{application,main}.py.tmpl`
 - Create: `templates/framework/flask/composition/{providers,blueprints}.py.tmpl`
 - Create: `templates/framework/flask/fragment.deps.toml.tmpl`
 
 **Interfaces:** `compat.Frameworks["flask"].CompositionProtocols = ["dishka"]`
 (Task 3) — `providers.py`'s `{{INSERT:di-import}}`/`{{INSERT:di-provide}}`
-are fed by the **same** `contrib/dishka/` fragments Tasks 19/22/23 already
+are fed by the **same** `protocol/dishka/` fragments Tasks 19/22/23 already
 wrote for FastAPI (`DbProvider`, `AuthentikProvider`, `OpenBAOProvider`,
 `TemporalProvider`) — no cloning, no `cp` loop, because
 `CollectAxisContribution` (Task 9) looks the fragments up by protocol, and
@@ -5300,9 +5882,14 @@ boundary), only whatever a Dishka-compatible **entity** contributes
 directly, once one exists for Flask.
 
 (`compat.EntityRequirements`/`ValidateEntities` already carry
-`SupportedFrameworks` and the `framework` parameter from Task 24 — no
-further compat change needed here; `TestValidateEntities_TeamOnlyOnFastAPI`
-from Task 24 Step 1 already covers Flask being rejected.)
+`SupportedFrameworks` and the `framework` parameter from Task 24 — this
+task does not touch `internal/compat/compat.go` at all; an earlier draft
+of this task's Files list claimed it still needed to add
+`SupportedFrameworks` there, which Task 24 already did five tasks
+earlier, and separately cited a test named `TestValidateEntities_TeamOnlyOnFastAPI`
+that does not exist — the actual test from Task 24 Step 1 is
+`TestValidateEntities_TeamRequiresTenancyAndAuthentik`, which already
+covers Flask being rejected for `team`.)
 
 - [ ] **Step 1: Write the Flask app factory**
 
@@ -5435,11 +6022,11 @@ go run ./cmd/generator new --target internal/engine/testdata/golden/flask-nonten
 ```
 
 (No `--entities team` here — Step 1's constraint forbids it for Flask.
-This also means `contrib/dishka`'s `AuthentikProvider` fragment is not
-active either, since `--auth self-hosted` was chosen; this fixture
-exercises `DbProvider` only, which is sufficient to prove the shared
-`contrib/dishka` mechanism works without re-deriving every kernel axis's
-Flask coverage in one fixture.)
+This also means `auth/authentik/protocol/dishka/`'s `AuthentikProvider`
+fragment is not active either, since `--auth self-hosted` was chosen;
+this fixture exercises `DbProvider` only, which is sufficient to prove
+the shared `protocol/dishka` mechanism works without re-deriving every
+kernel axis's Flask coverage in one fixture.)
 
 Add the matching case to `golden_test.go`.
 
@@ -5527,11 +6114,55 @@ func RegisterLitestarComposition(templatesFS fs.FS) error {
 
 Add the matching call in `cmd/generator/main.go`.
 
-- [ ] **Step 2: Add the generic `_scaffold`**
+- [ ] **Step 2: Add the generic `_scaffold`, with its route and `dishka` registration fragments**
+
+Round-6 critic Major #5 / architect B6: an earlier draft of this step
+shipped only a comment file with no route handler and no fragments for
+either of `litestar`'s composition markers (`route-import`/`route-include`
+in `composition/routes.py.tmpl`) — `add-entity` on a Litestar project
+wrote a dead file and reported success, and — since `litestar` declares
+the `dishka` protocol just like Flask does — nothing paralleled Task 29
+Step 3's `di-import`/`di-provide`/`provider.py` for Litestar either:
 
 ```python
 # templates/framework/litestar/entity-inbound/_scaffold/infrastructure/route.py.tmpl
-# TODO: add Litestar route handlers for {{.EntityName}} here.
+from litestar import get
+
+
+@get('/api/v1/{slug:str}/{{.EntityName}}')
+async def {{.EntityName}}_list(slug: str) -> dict:
+    # TODO: wire a real use case (manual DI — see
+    # internal/compat.Frameworks["litestar"].DI).
+    return {}
+```
+
+```python
+# templates/framework/litestar/entity-inbound/_scaffold/fragment.route-import.py.tmpl
+from {{modpath .EntityName "infrastructure" "route"}} import {{.EntityName}}_list
+```
+
+```python
+# templates/framework/litestar/entity-inbound/_scaffold/fragment.route-include.py.tmpl
+    {{.EntityName}}_list,
+```
+
+```python
+# templates/framework/litestar/entity-inbound/_scaffold/infrastructure/provider.py.tmpl
+from dishka import Provider, Scope
+
+
+class {{.EntityClassName}}Provider(Provider):
+    scope = Scope.REQUEST
+```
+
+```python
+# templates/framework/litestar/entity-inbound/_scaffold/fragment.di-import.py.tmpl
+from {{modpath .EntityName "infrastructure" "provider"}} import {{.EntityClassName}}Provider
+```
+
+```python
+# templates/framework/litestar/entity-inbound/_scaffold/fragment.di-provide.py.tmpl
+        {{.EntityClassName}}Provider(),
 ```
 
 - [ ] **Step 3: Verify, smoke-test, golden fixture/test, commit**
@@ -5557,10 +6188,11 @@ git commit -m "Add the Litestar framework profile, inheriting shared dishka frag
 ### Task 31: `framework/django` + `db/django-orm-postgres`
 
 **Files:**
-- Create: `templates/framework/django/src/{{.ProjectName}}/{settings,urls,wsgi}.py.tmpl`, `src/manage.py.tmpl`
+- Create: `templates/framework/django/src/{{.ProjectName}}/wsgi.py.tmpl`, `src/manage.py.tmpl` (**not** `settings.py`/`urls.py` — those exist only as the composition templates below; see the round-6 critic Major #2/architect B4 note after Step 1)
 - Create: `templates/framework/django/composition/{settings_apps,urls}.py.tmpl`
+- Create: `templates/framework/django/fragment.{deps.toml,env}.tmpl` (round-6 critic Critical #2 — no earlier draft of this task contributed a `django` dependency at all)
 - Create: `templates/db/django-orm-postgres/fragment.{deps.toml,env}.tmpl`
-- Create: `templates/framework/django/entity-inbound/_scaffold/infrastructure/views.py.tmpl`
+- Create: `templates/framework/django/entity-inbound/_scaffold/infrastructure/views.py.tmpl`, `fragment.url-include.py.tmpl`
 
 **Interfaces:** `compat.Frameworks["django"].CompositionProtocols =
 ["django-apps", "django-urls"]` — no kernel axis in this plan declares
@@ -5568,11 +6200,30 @@ either protocol (matching Rev 2's already-correct instinct that Django
 gets no kernel-axis HTTP wiring in this iteration; the difference here is
 that this is now a deliberate, empty-but-valid protocol declaration
 rather than a silent gap the validator can't see), so `django`'s
-composition files render with zero fragments by default — every marker
-sits inside a list literal, which stays valid empty, matching Litestar's
-pattern rather than needing a `pass`-guard.
+composition files render with zero fragments by default except for what
+the generic entity `_scaffold` itself contributes via `fragment.url-include`
+(see Step 2) — every other marker sits inside a list literal, which stays
+valid empty, matching Litestar's pattern rather than needing a
+`pass`-guard.
 
-- [ ] **Step 1: Write Django's settings/urls/manage.py/wsgi.py as ordinary axis content, and its composition-root files with markers**
+**Module-path convention, stated once here because it drives every path
+below:** `[tool.setuptools.packages.find] include = ["src*"]` (Task 17)
+makes the installed, importable package root **`src`**, not the project
+root — so the Django project package's dotted Python path is
+`src.{{.ProjectName}}`, never bare `{{.ProjectName}}`. An earlier draft
+of this task used `{{.ProjectName}}.settings` throughout, which only
+happens to resolve when `manage.py` is invoked as `python src/manage.py`
+(that puts `src/` itself on `sys.path[0]`, making `{{.ProjectName}}`
+importable directly) — a different, incompatible resolution path from
+every other verification this plan runs, including Task 25's
+`pkgutil.walk_packages(src.__path__, prefix='src.')`, which imports the
+installed package as `src.{{.ProjectName}}.wsgi` and needs
+`DJANGO_SETTINGS_MODULE` to be `src.{{.ProjectName}}.settings` to
+resolve (round-6 critic Major #3 / architect B3). Every reference below
+uses `src.{{.ProjectName}}` consistently, and Step 3's verification
+command is updated to match.
+
+- [ ] **Step 1: Write Django's manage.py/wsgi.py as ordinary axis content, and its composition-root settings/urls files with markers**
 
 ```python
 # templates/framework/django/src/{{.ProjectName}}/wsgi.py.tmpl
@@ -5580,7 +6231,7 @@ import os
 
 from django.core.wsgi import get_wsgi_application
 
-os.environ.setdefault('DJANGO_SETTINGS_MODULE', '{{.ProjectName}}.settings')
+os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'src.{{.ProjectName}}.settings')
 application = get_wsgi_application()
 ```
 
@@ -5591,7 +6242,7 @@ import os
 import sys
 
 if __name__ == '__main__':
-    os.environ.setdefault('DJANGO_SETTINGS_MODULE', '{{.ProjectName}}.settings')
+    os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'src.{{.ProjectName}}.settings')
     from django.core.management import execute_from_command_line
     execute_from_command_line(sys.argv)
 ```
@@ -5636,7 +6287,7 @@ DATABASES = {
     }
 }
 
-ROOT_URLCONF = '{{.ProjectName}}.urls'
+ROOT_URLCONF = 'src.{{.ProjectName}}.urls'
 ```
 
 ```python
@@ -5665,14 +6316,41 @@ func RegisterDjangoComposition(templatesFS fs.FS) error {
 
 (Both registered filenames contain `{{.ProjectName}}` — this is exactly
 what Task 6's `Assemble` templates output-path **keys** for, verified by
-`TestAssemble_TemplatesTheOutputPathKey`. Django's `settings.py` is
-**only** the composition template now — there is no separate ordinary-axis
-copy of it, closing the double-ownership defect the previous revision
-had.)
+`TestAssemble_TemplatesTheOutputPathKey`. Django's `settings.py`/`urls.py`
+are **only** composition templates — there is no separate ordinary-axis
+copy of either, per the Files list above; round-6 critic Major #2 /
+architect B4 found an earlier draft of this task's Files list still
+listing them as ordinary content too, which would make `RenderAxis` and
+`Assemble` both emit `src/{{.ProjectName}}/settings.py` and trip
+`pipeline.go`'s `addFile` collision guard. The Files list above already
+reflects the fix; there is nothing further to do in this step beyond not
+reintroducing them.)
 
 Add the matching call in `cmd/generator/main.go`.
 
-- [ ] **Step 2: Write DB fragments and the generic `_scaffold`**
+- [ ] **Step 2: Write the framework's own deps/env, DB fragments, and the generic `_scaffold` with its URL-registration fragment**
+
+```toml
+# templates/framework/django/fragment.deps.toml.tmpl
+  "django==5.1.4",
+```
+
+(Round-6 critic Critical #2: no earlier draft of this task contributed a
+`django` dependency at all — `templates/framework/django/fragment.deps.toml.tmpl`
+did not exist, so a generated Django project's `pyproject.toml` never
+listed `django` itself, and Step 3's own verification command below
+would fail at its first line with `ModuleNotFoundError: No module named
+'django'`. Every other framework axis — `fastapi`/`flask`/`litestar`/`robyn`
+— already contributes its own framework package this same way; Django
+was the one exception.)
+
+```bash
+# templates/framework/django/fragment.env.tmpl
+DJANGO_SECRET_KEY=change-me-long-random
+```
+
+(`settings_apps.py.tmpl` reads `DJANGO_SECRET_KEY` — Step 1 above — but
+no fragment emitted it into `.env.example` in an earlier draft.)
 
 ```toml
 # templates/db/django-orm-postgres/fragment.deps.toml.tmpl
@@ -5701,15 +6379,41 @@ class {{.EntityClassName}}View(View):
         return JsonResponse({})
 ```
 
+```python
+# templates/framework/django/entity-inbound/_scaffold/fragment.url-include.py.tmpl
+    path('{{.EntityName}}/<str:slug>/', {{modpath .EntityName "infrastructure" "views"}}.{{.EntityClassName}}View.as_view()),
+```
+
+(Round-6 critic Major #5 / architect B6: an earlier draft of this task
+shipped only `views.py.tmpl` with no fragment contributing to either of
+`django`'s composition markers, so `add-entity` on a Django project wrote
+a view class and reported success while registering nothing reachable —
+exactly the "syntactically valid but silently unregistered" failure spec
+§15.4 exists to close. The generic scaffold's `View` needs no Django
+"app" machinery (no models, no admin, no migrations), so only
+`fragment.url-include` is needed here — `fragment.installed-app` stays
+unused by this task, since `INSTALLED_APPS` gates app-level features
+this scaffold doesn't have, not URL routing.)
+
 - [ ] **Step 3: Verify with `manage.py check`, add golden fixture/test, commit**
 
 ```bash
 go run ./cmd/generator new --target /tmp/django-check --project-name acme \
   --framework django --db django-orm-postgres --auth self-hosted --secrets none --layout feature-first
 cd /tmp/django-check && python -m venv .venv && .venv/bin/pip install -e . >/dev/null
-DJANGO_SETTINGS_MODULE=acme.settings .venv/bin/python src/manage.py check
+.venv/bin/python -m src.manage check
 cd - && rm -rf /tmp/django-check
 ```
+
+(Invoked as `python -m src.manage`, not `python src/manage.py` — the
+latter puts `src/` itself on `sys.path[0]`, making `{{.ProjectName}}`
+resolve as a top-level package and silently masking the
+`src.{{.ProjectName}}` path mismatch this step's module-path convention
+note exists to prevent; `-m src.manage` resolves through the editable
+install exactly like Task 25's smoke check does, so this verification
+step and the automated one agree by construction. `DJANGO_SETTINGS_MODULE`
+no longer needs to be passed on the command line — `manage.py.tmpl`
+Step 1 already defaults it to `src.{{.ProjectName}}.settings`.)
 
 Expected: `System check identified no issues`.
 
@@ -5794,7 +6498,7 @@ func RegisterRobynComposition(templatesFS fs.FS) error {
 
 Add the matching call in `cmd/generator/main.go`.
 
-- [ ] **Step 2: Add the generic `_scaffold`**
+- [ ] **Step 2: Add the generic `_scaffold`, with its registration fragments**
 
 ```python
 # templates/framework/robyn/entity-inbound/_scaffold/infrastructure/route.py.tmpl
@@ -5804,6 +6508,26 @@ from robyn import Robyn
 def register(app: Robyn) -> None:
     pass  # TODO: add a route for {{.EntityName}} here.
 ```
+
+```python
+# templates/framework/robyn/entity-inbound/_scaffold/fragment.route-register-import.py.tmpl
+from {{modpath .EntityName "infrastructure" "route"}} import register as register_{{.EntityName}}
+```
+
+```python
+# templates/framework/robyn/entity-inbound/_scaffold/fragment.route-register-call.py.tmpl
+    register_{{.EntityName}}(app)
+```
+
+(Round-6 critic Major #5 / architect B6: an earlier draft of this task
+shipped `route.py.tmpl`'s `register(app)` function with nothing calling
+it — `register_routes.py.tmpl`'s two markers had no contributor, so
+`add-entity` on a Robyn project wrote a file and reported success while
+`register_all_routes` stayed exactly `pass`. These two fragments close
+that: the import fragment brings each entity's `register` function in
+under a name unique per entity (`register_{{.EntityName}}`, since two
+entities both named `register` in the same `from …import` block would
+collide), and the call fragment invokes it.)
 
 - [ ] **Step 3: Verify, smoke-test, golden fixture/test, commit**
 
@@ -5828,34 +6552,53 @@ git commit -m "Add the Robyn profile with a single shared app instance and pass-
 ### Task 33: `db/sqlalchemy-mysql` axis (no symlinks — `go:embed` cannot follow them)
 
 **Files:**
-- Create: `templates/db/sqlalchemy-mysql/src/shared/db/*.tmpl` (a real, independent copy of the driver-agnostic files, not a symlink)
+- Create: `templates/db/sqlalchemy-mysql/src/shared/db/{init_db,exceptions}.py.tmpl`, `src/shared/db/base/{models,repository,scpecifications}.py.tmpl` (a real, independent copy of the driver-agnostic files, not a symlink)
+- Create: `templates/db/sqlalchemy-mysql/protocol/dishka/src/shared/db/provider.py.tmpl` (copy of `sqlalchemy-postgres`'s post-Task-19 `DbProvider`, same protocol-gated placement — round-6 critic Critical #3)
 - Create: `templates/db/sqlalchemy-mysql/fragment.{deps.toml,compose-services.yml,compose-volumes.yml,env}.tmpl`
-- Create: `templates/db/sqlalchemy-mysql/contrib/dishka/fragment.{di-import,di-provide}.py.tmpl` (identical content to `sqlalchemy-postgres`'s — same `DbProvider` class, different connection settings)
+- Create: `templates/db/sqlalchemy-mysql/protocol/dishka/fragment.{di-import,di-provide}.py.tmpl` (identical content to `sqlalchemy-postgres`'s — same `DbProvider` class, different connection settings)
+- Create: `templates/db/sqlalchemy-mysql/contrib/fastapi-exceptions/fragment.{exception-import,infrastructure-exception-map-entry}.py.tmpl` (the `DatabaseError` mapping Task 22 gave `sqlalchemy-postgres` — round-6 critic Critical #3)
 - Test: `internal/engine/drift_test.go`
 
 **Interfaces:** `go:embed` does not follow symlinks (confirmed during the
 second review round) — the previous revision's "symlink or duplicate"
 open question is resolved here as **duplicate, with an explicit
 byte-equality drift test** on the files that must stay identical between
-the two SQLAlchemy DB axes (`base.py`, `init_db.py`, `provider.py`,
-`exceptions.py` — verify the exact set against the real
-`templates/db/sqlalchemy-postgres/src/shared/db/` layout from Task 19
-before copying).
+the two SQLAlchemy DB axes. **Verify the real layout with `find` before
+writing a single copy command** — an earlier draft of this task assumed
+a flat `base.py`/`provider.py` layout and both assumptions were wrong:
+the live tree (confirmed by round-6 critic Critical #3) has `base/` as a
+**package** (`base/__init__.py`, `base/models.py`, `base/repository.py`,
+`base/scpecifications.py`, no top-level `base.py` at all), and
+`provider.py` moved out of ordinary content into
+`templates/db/sqlalchemy-postgres/protocol/dishka/src/shared/db/provider.py.tmpl`
+by Task 19's dishka carve-out — copying from the old `src/shared/db/provider.py.tmpl`
+path (as an earlier draft did) would silently copy nothing there and
+leave `sqlalchemy-mysql` with no `DbProvider` at all, while
+`init_db.py`'s `from src.shared.db.base.models import BaseDBModel`
+(needed by every db axis, tenant or not) would `ModuleNotFoundError` in
+every `sqlalchemy-mysql` project without the `base/` package present.
 
-- [ ] **Step 1: Inspect the real layout, then copy the driver-agnostic files**
+- [ ] **Step 1: Inspect the real layout, then copy the driver-agnostic files from their actual (post-Task-19) locations**
 
 ```bash
-find templates/db/sqlalchemy-postgres/src/shared/db -type f
-mkdir -p templates/db/sqlalchemy-mysql/src/shared/db
-cp templates/db/sqlalchemy-postgres/src/shared/db/base.py.tmpl templates/db/sqlalchemy-mysql/src/shared/db/base.py.tmpl
+find templates/db/sqlalchemy-postgres/src/shared/db templates/db/sqlalchemy-postgres/protocol/dishka -type f
+mkdir -p templates/db/sqlalchemy-mysql/src/shared/db/base
+cp templates/db/sqlalchemy-postgres/src/shared/db/base/models.py.tmpl templates/db/sqlalchemy-mysql/src/shared/db/base/models.py.tmpl
+cp templates/db/sqlalchemy-postgres/src/shared/db/base/repository.py.tmpl templates/db/sqlalchemy-mysql/src/shared/db/base/repository.py.tmpl
+cp templates/db/sqlalchemy-postgres/src/shared/db/base/scpecifications.py.tmpl templates/db/sqlalchemy-mysql/src/shared/db/base/scpecifications.py.tmpl
 cp templates/db/sqlalchemy-postgres/src/shared/db/init_db.py.tmpl templates/db/sqlalchemy-mysql/src/shared/db/init_db.py.tmpl
-cp templates/db/sqlalchemy-postgres/src/shared/db/provider.py.tmpl templates/db/sqlalchemy-mysql/src/shared/db/provider.py.tmpl
 cp templates/db/sqlalchemy-postgres/src/shared/db/exceptions.py.tmpl templates/db/sqlalchemy-mysql/src/shared/db/exceptions.py.tmpl
+mkdir -p templates/db/sqlalchemy-mysql/protocol/dishka/src/shared/db
+cp templates/db/sqlalchemy-postgres/protocol/dishka/src/shared/db/provider.py.tmpl templates/db/sqlalchemy-mysql/protocol/dishka/src/shared/db/provider.py.tmpl
 ```
 
-(Adjust the copied filenames/paths to whatever Step 1's `find` actually
-shows — the four names above are illustrative of "the driver-agnostic
-subset," not a guaranteed exact match to the real file layout.)
+(`scpecifications.py` is spelled exactly that way in the live tree — a
+pre-existing typo this task preserves rather than "fixes", since
+correcting it would drift the byte-equality Step 3 checks against
+`sqlalchemy-postgres`'s copy. If `find`'s output above shows anything
+different from this list — e.g. an additional file neither axis's
+`db_settings.py.tmpl` needs — adjust the copy list and Step 3's
+`shared` slice together, not just one of them.)
 
 - [ ] **Step 2: Write the MySQL-specific settings file and fragments**
 
@@ -5920,16 +6663,35 @@ MYSQL_DB={{.ProjectName}}
 ```
 
 ```python
-# templates/db/sqlalchemy-mysql/contrib/dishka/fragment.di-import.py.tmpl
+# templates/db/sqlalchemy-mysql/protocol/dishka/fragment.di-import.py.tmpl
 from src.shared.db.provider import DbProvider
 ```
 
 ```python
-# templates/db/sqlalchemy-mysql/contrib/dishka/fragment.di-provide.py.tmpl
+# templates/db/sqlalchemy-mysql/protocol/dishka/fragment.di-provide.py.tmpl
         DbProvider(),
 ```
 
-- [ ] **Step 3: Add the drift test**
+```python
+# templates/db/sqlalchemy-mysql/contrib/fastapi-exceptions/fragment.exception-import.py.tmpl
+from src.shared.db.exceptions import DatabaseError
+```
+
+```python
+# templates/db/sqlalchemy-mysql/contrib/fastapi-exceptions/fragment.infrastructure-exception-map-entry.py.tmpl
+    DatabaseError: status.HTTP_503_SERVICE_UNAVAILABLE,
+```
+
+(Task 22 added this same pair for `sqlalchemy-postgres` only — round-6
+critic Critical #3 flagged that `sqlalchemy-mysql` silently loses the
+`DatabaseError → 503` mapping without it, exactly the same "thin copy
+axis missing a fragment the reference axis ships" defect the drift test
+above exists to catch for ordinary content, but fragments aren't covered
+by that byte-equality check since they live in a different directory
+per axis — add this one explicitly rather than relying on the drift test
+to notice.)
+
+- [ ] **Step 3: Add the drift test — covering the `base/` package and the relocated `provider.py`**
 
 ```go
 // internal/engine/drift_test.go
@@ -5941,10 +6703,17 @@ import (
 )
 
 func TestSQLAlchemyDBAxes_DriverAgnosticFilesStayInSync(t *testing.T) {
-	shared := []string{"base.py.tmpl", "init_db.py.tmpl", "provider.py.tmpl", "exceptions.py.tmpl"}
+	shared := []string{
+		"src/shared/db/base/models.py.tmpl",
+		"src/shared/db/base/repository.py.tmpl",
+		"src/shared/db/base/scpecifications.py.tmpl",
+		"src/shared/db/init_db.py.tmpl",
+		"src/shared/db/exceptions.py.tmpl",
+		"protocol/dishka/src/shared/db/provider.py.tmpl",
+	}
 	for _, name := range shared {
-		pg, errPg := os.ReadFile("../../templates/db/sqlalchemy-postgres/src/shared/db/" + name)
-		my, errMy := os.ReadFile("../../templates/db/sqlalchemy-mysql/src/shared/db/" + name)
+		pg, errPg := os.ReadFile("../../templates/db/sqlalchemy-postgres/" + name)
+		my, errMy := os.ReadFile("../../templates/db/sqlalchemy-mysql/" + name)
 		if errPg != nil || errMy != nil {
 			t.Fatalf("%s: postgres err=%v mysql err=%v", name, errPg, errMy)
 		}
@@ -5954,6 +6723,14 @@ func TestSQLAlchemyDBAxes_DriverAgnosticFilesStayInSync(t *testing.T) {
 	}
 }
 ```
+
+(Paths above are relative to each axis's own root, not to a common
+`src/shared/db/` prefix, since `provider.py.tmpl` and the rest now live
+under different subtrees — `protocol/dishka/` vs `src/` — following
+Task 19's dishka carve-out. An earlier draft of this test hardcoded a
+`base.py.tmpl` entry that never existed in either axis and omitted the
+`base/` package entirely, so it would `t.Fatalf` on its very first
+comparison rather than catching drift.)
 
 - [ ] **Step 4: Verify, add golden fixture/test, commit**
 
@@ -6154,6 +6931,9 @@ func TestValidateAllCombinations_NoTenantComboViolatesConsistency(t *testing.T) 
 		if err := compat.ValidateTenancyConsistency(c.Tenancy, c.DB, c.Auth, c.Secrets); err != nil {
 			t.Errorf("generated an inconsistent tenant combination %+v: %v", c, err)
 		}
+		if err := compat.ValidateTenancyFrameworkSupport(c.Tenancy, c.Framework); err != nil {
+			t.Errorf("generated a tenant combination on an unsupported framework %+v: %v", c, err)
+		}
 	}
 }
 ```
@@ -6186,20 +6966,25 @@ type combination struct {
 }
 
 // combinationsToValidate generates one non-tenant combination per
-// framework×db plus one tenant combination per framework×db where db is
+// framework×db plus one tenant combination per fastapi×db where db is
 // sqlalchemy-* (the only db compat.ValidateTenancyConsistency allows with
-// tenancy=true). compat.ValidateTenancyConsistency is a biconditional
-// (spec §16): tenancy=true requires auth=authentik, secrets=openbao, and
-// db=sqlalchemy-*; tenancy=false requires auth=self-hosted and
-// secrets=none (authentik/openbao's own ordinary content is itself
-// tenant-scoped, so they are rejected outright when tenancy=false, not
-// merely "unnecessary"). Auth/secrets are therefore fixed per branch, not
-// cycled — cycling them independently (as an earlier revision did) made
-// half the non-tenant combinations inconsistent by construction. Layout
-// and temporal still cycle on independent counters since neither is
-// constrained by the tenancy biconditional, so every generated
-// combination is guaranteed consistent by construction rather than
-// filtered after the fact.
+// tenancy=true, and — per compat.ValidateTenancyFrameworkSupport, round-6
+// architect finding B5 — the only framework tenancy is wired for in this
+// revision; generating a tenant combo for flask/litestar/robyn would
+// violate that check exactly as it would violate ValidateTenancyConsistency
+// to generate one with db=none, so it is excluded the same way, not
+// merely skipped by accident). compat.ValidateTenancyConsistency is a
+// biconditional (spec §16): tenancy=true requires auth=authentik,
+// secrets=openbao, and db=sqlalchemy-*; tenancy=false requires
+// auth=self-hosted and secrets=none (authentik/openbao's own ordinary
+// content is itself tenant-scoped, so they are rejected outright when
+// tenancy=false, not merely "unnecessary"). Auth/secrets are therefore
+// fixed per branch, not cycled — cycling them independently (as an
+// earlier revision did) made half the non-tenant combinations
+// inconsistent by construction. Layout and temporal still cycle on
+// independent counters since neither is constrained by the tenancy
+// biconditional, so every generated combination is guaranteed consistent
+// by construction rather than filtered after the fact.
 func combinationsToValidate() []combination {
 	frameworks := make([]string, 0, len(compat.Frameworks))
 	for fw := range compat.Frameworks {
@@ -6225,15 +7010,13 @@ func combinationsToValidate() []combination {
 			temporalIdx++
 			combos = append(combos, nonTenant)
 
-			if db == "sqlalchemy-postgres" || db == "sqlalchemy-mysql" {
+			if fw == "fastapi" && (db == "sqlalchemy-postgres" || db == "sqlalchemy-mysql") {
 				tenant := combination{
 					Framework: fw, DB: db, Auth: "authentik", Secrets: "openbao",
 					Layout: layouts[dbIdx%len(layouts)], Tenancy: true, Temporal: temporalIdx%2 == 0,
+					Entities: []string{"team"},
 				}
 				temporalIdx++
-				if fw == "fastapi" {
-					tenant.Entities = []string{"team"}
-				}
 				combos = append(combos, tenant)
 			}
 		}
@@ -6371,7 +7154,7 @@ git commit -m "Add CI: Go build/test/validate, plus real per-fixture Python boot
 
 ## Final Self-Review Notes (for the executing agent)
 
-- Every kernel axis's `contrib/dishka/` fragment is written **once** and
+- Every kernel axis's `protocol/dishka/` fragment is written **once** and
   consumed by every framework whose `compat.ProtocolsFor` includes
   `"dishka"` — never clone a fragment across framework directories.
   Finding a `cp` loop targeting a framework-named directory anywhere in a
@@ -6380,10 +7163,21 @@ git commit -m "Add CI: Go build/test/validate, plus real per-fixture Python boot
   `Provider` that wires them) belongs under `protocol/<protocol>/`, not
   under the axis's ordinary content — verify this by checking whether the
   file imports the web framework directly before deciding where it goes.
+- The same applies to any file that imports `dishka` itself, even with no
+  web-framework import at all (round-6 critic Critical #1): `DbProvider`,
+  `AuthentikProvider`, `OpenBAOProvider`, and `TemporalProvider` all
+  import only `dishka`, no web framework, and all four were found as
+  ordinary content in an earlier draft — rendering unconditionally into
+  Django/Robyn projects that never install `dishka`. The test is "does
+  this module import a package no `db=none`/`auth=self-hosted`/
+  `secrets=none`/`temporal=off` combination is guaranteed to install",
+  not "does this module import FastAPI specifically."
 - `team` requires `tenancy=true`, `auth=authentik`, and `framework=fastapi`
   by explicit, enforced constraint (`compat.EntityRequirements`) — this
   is a real domain-fit fact about the demo entity, verified against the
-  live codebase, not a workaround.
+  live codebase, not a workaround. `tenancy=true` itself now carries the
+  same kind of framework constraint (`compat.ValidateTenancyFrameworkSupport`,
+  Task 3) — an axis, not just an entity, can require a specific framework.
 - Per the user's requested review process: this revision is to be sent
   through `oh-my-claudecode:critic` and `oh-my-claudecode:architect`
   again, iterating until both converge, before execution begins.
