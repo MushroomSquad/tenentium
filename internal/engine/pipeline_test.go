@@ -164,6 +164,49 @@ func TestSQLAlchemyPostgresInitDb_TenantModelImportGuardedByTenancy(t *testing.T
 	}
 }
 
+// TestTenancyOn_TemporalOff_RenderedTreeNeverMentionsTemporalio is the
+// render-time regression test for spec §15.3 (Task 21 Step 3): the real
+// TemporalTenancyAdapter's whole body (including its module-level
+// `from temporalio.client import Client`) must be wrapped in
+// `{{if .Temporal}}`, and tenancy/on's provider.py.tmpl must decide between
+// the real and null adapter entirely at render time via `.Temporal` — never
+// via a runtime read of `_temporal_settings.enabled`. tenancy/on's ordinary
+// content and its protocol/fastapi-router subtree both render whenever
+// `Tenancy: true`, independent of `.Temporal` (see TestActiveAxes in
+// context_test.go), so a `Tenancy: true, Temporal: false` render is the one
+// place a leftover unconditional `temporalio` import, or an unconditional
+// `_temporal_settings = get_temporal_settings()` module-level statement,
+// would surface. Checking only "temporalio" would miss a
+// `_temporal_settings`/`get_temporal_settings`-shaped bug, since neither
+// contains "temporalio" as a substring — so all three are checked.
+func TestTenancyOn_TemporalOff_RenderedTreeNeverMentionsTemporalio(t *testing.T) {
+	bc := BuildContext{ProjectName: "acme", Tenancy: true, Temporal: false}
+	out, frags, err := CollectAxisContribution(templates.FS, "tenancy", "on", bc, []string{"fastapi-router", "fastapi-exceptions"})
+	if err != nil {
+		t.Fatalf("CollectAxisContribution: %v", err)
+	}
+
+	banned := []string{"temporalio", "temporal_settings", "get_temporal_settings"}
+
+	checkContent := func(label string, content string) {
+		for _, substr := range banned {
+			if strings.Contains(content, substr) {
+				t.Errorf("%s contains banned substring %q; content:\n%s", label, substr, content)
+			}
+		}
+	}
+
+	if len(out.Files) == 0 {
+		t.Fatalf("expected tenancy/on to render files with Tenancy: true, got none")
+	}
+	for _, f := range out.Files {
+		checkContent(f.RelPath, string(f.Content))
+	}
+	for _, f := range frags {
+		checkContent("fragment "+f.Name, string(f.Content))
+	}
+}
+
 func TestDeriveInitFiles_SkipsExistingSkipsNonSrc_CreatesNewOnes(t *testing.T) {
 	existing := map[string][]byte{"src/billing/__init__.py": nil}
 	files := []RenderedFile{
