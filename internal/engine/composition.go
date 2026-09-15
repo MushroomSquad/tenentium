@@ -119,11 +119,29 @@ func CollectAxisContribution(templatesFS fs.FS, axis, value string, bc BuildCont
 // path surfaces as a normal error return instead of a startup panic.
 func RegisterFastAPIComposition(templatesFS fs.FS) error {
 	for filename, embeddedPath := range map[string]string{
-		"src/shared/di/providers.py":                        "framework/fastapi/composition/providers.py.tmpl",
+		"src/shared/di/providers.py":                         "framework/fastapi/composition/providers.py.tmpl",
 		"src/shared/web/routes/router.py":                    "framework/fastapi/composition/router.py.tmpl",
 		"src/shared/web/exception_handling/exception_map.py": "framework/fastapi/composition/exception_map.py.tmpl",
 	} {
 		if err := RegisterCompositionTemplate(templatesFS, "fastapi", filename, embeddedPath); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RegisterFlaskComposition registers Flask's composition-root templates
+// (providers.py, blueprints.py) against templatesFS. Call this explicitly
+// — from cmd/generator's main() and from any test exercising Generate with
+// framework=flask — never from a package-level func init() or var
+// initializer, so a missing embedded path surfaces as a normal error
+// return instead of a startup panic.
+func RegisterFlaskComposition(templatesFS fs.FS) error {
+	for filename, embeddedPath := range map[string]string{
+		"src/shared/di/providers.py":          "framework/flask/composition/providers.py.tmpl",
+		"src/shared/web/routes/blueprints.py": "framework/flask/composition/blueprints.py.tmpl",
+	} {
+		if err := RegisterCompositionTemplate(templatesFS, "flask", filename, embeddedPath); err != nil {
 			return err
 		}
 	}

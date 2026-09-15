@@ -1,0 +1,4 @@
+from flask import Blueprint
+
+blueprint = Blueprint('{{.EntityName}}', __name__, url_prefix='/api/v1/<slug>/{{.EntityName}}')
+# TODO: add routes here (same limitation as generator/new_context.py today).

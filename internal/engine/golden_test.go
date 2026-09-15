@@ -12,6 +12,9 @@ func TestGolden_ReferenceProfile_MatchesFixtures(t *testing.T) {
 	if err := RegisterFastAPIComposition(templates.FS); err != nil {
 		t.Fatalf("RegisterFastAPIComposition: %v", err)
 	}
+	if err := RegisterFlaskComposition(templates.FS); err != nil {
+		t.Fatalf("RegisterFlaskComposition: %v", err)
+	}
 	cases := []struct {
 		name string
 		bc   BuildContext
@@ -24,6 +27,11 @@ func TestGolden_ReferenceProfile_MatchesFixtures(t *testing.T) {
 		{"fastapi-nontenant-layer-first", BuildContext{
 			ProjectName: "acme", Framework: "fastapi", DB: "sqlalchemy-postgres",
 			Tenancy: false, Layout: "layer-first", AuthAdapter: "self-hosted",
+			SecretsAdapter: "none", Temporal: false,
+		}},
+		{"flask-nontenant-feature-first", BuildContext{
+			ProjectName: "acme", Framework: "flask", DB: "sqlalchemy-postgres",
+			Tenancy: false, Layout: "feature-first", AuthAdapter: "self-hosted",
 			SecretsAdapter: "none", Temporal: false,
 		}},
 	}

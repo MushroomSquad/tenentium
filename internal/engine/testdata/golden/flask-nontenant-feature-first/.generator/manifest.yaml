@@ -1,0 +1,13 @@
+generator_version: 0.1.0
+project_name: acme
+framework: flask
+db: sqlalchemy-postgres
+tenancy: false
+layout: feature-first
+auth_adapter: self-hosted
+secrets_adapter: none
+temporal: false
+entities: []
+composition_hashes:
+    src/shared/di/providers.py: 8123603f936c7072510cae2a1fa0a114f8beecaccb2b0e8b87221573e6190a5d
+    src/shared/web/routes/blueprints.py: d32e0f073ced9a238ba4a9cf81555ce6ad18751eb9601f5cdbd4c943285e21c8

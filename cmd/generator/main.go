@@ -20,7 +20,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	// (Tasks 29-32 add their own Register<Framework>Composition calls here too.)
+	if err := engine.RegisterFlaskComposition(templates.FS); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	// (Tasks 30-32 add their own Register<Framework>Composition calls here too.)
 	switch args[1] {
 	case "new":
 		return runNew(args[2:], stdout, stderr)
