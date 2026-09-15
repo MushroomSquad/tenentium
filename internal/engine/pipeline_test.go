@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"projectgen/internal/manifest"
+	"projectgen/templates"
 )
 
 func TestGenerate_WritesFilesCompositionRootManifestAndDerivedInitFiles(t *testing.T) {
@@ -72,6 +73,52 @@ func TestGenerate_TargetAlreadyExists_Errors(t *testing.T) {
 	bc := BuildContext{Framework: "demo", DB: "none", AuthAdapter: "none", SecretsAdapter: "none", Layout: "feature-first"}
 	if err := Generate(fsys, bc, target); err == nil {
 		t.Fatalf("expected error when target directory already exists")
+	}
+}
+
+// TestFastAPIApplicationPy_ImportAndCallSiteGuardsMatchDBAndTenancy is a
+// cheap render-time text assertion (not a full Python boot) that catches
+// an import/call-site guard mismatch in application.py.tmpl immediately —
+// far cheaper than waiting for a full smoke boot. It renders just the
+// framework/fastapi axis (RenderAxis), not the full Generate pipeline,
+// since the db/auth/secrets/tenancy axes this Generate would also need
+// don't exist on disk yet in this revision.
+func TestFastAPIApplicationPy_ImportAndCallSiteGuardsMatchDBAndTenancy(t *testing.T) {
+	cases := []struct {
+		name              string
+		db                string
+		tenancy           bool
+		wantAsyncEngine   bool
+		wantProvisionZero bool
+	}{
+		{name: "no db, no tenancy", db: "none", tenancy: false, wantAsyncEngine: false, wantProvisionZero: false},
+		{name: "sqlalchemy-postgres, no tenancy", db: "sqlalchemy-postgres", tenancy: false, wantAsyncEngine: true, wantProvisionZero: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := RenderAxis(templates.FS, "framework", "fastapi", BuildContext{DB: tc.db, Tenancy: tc.tenancy})
+			if err != nil {
+				t.Fatalf("RenderAxis: %v", err)
+			}
+			var content string
+			found := false
+			for _, f := range out.Files {
+				if f.RelPath == "src/shared/web/application.py" {
+					content = string(f.Content)
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("src/shared/web/application.py not found in rendered files: %+v", out.Files)
+			}
+			if strings.Contains(content, "AsyncEngine") != tc.wantAsyncEngine {
+				t.Errorf("AsyncEngine presence = %v, want %v; content:\n%s", strings.Contains(content, "AsyncEngine"), tc.wantAsyncEngine, content)
+			}
+			if strings.Contains(content, "provision_tenant_zero") != tc.wantProvisionZero {
+				t.Errorf("provision_tenant_zero presence = %v, want %v; content:\n%s", strings.Contains(content, "provision_tenant_zero"), tc.wantProvisionZero, content)
+			}
+		})
 	}
 }
 

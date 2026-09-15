@@ -1,4 +1,3 @@
-import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -6,13 +5,21 @@ from contextlib import asynccontextmanager
 import uvicorn
 from dishka.integrations.fastapi import setup_dishka
 from fastapi import FastAPI
+{{if or (eq .DB "sqlalchemy-postgres") (eq .DB "sqlalchemy-mysql")}}
 from sqlalchemy.ext.asyncio import AsyncEngine
+{{end}}
 from starlette.middleware.cors import CORSMiddleware
 
+{{if or (eq .DB "sqlalchemy-postgres") (eq .DB "sqlalchemy-mysql")}}
 from src.shared.db.init_db import init_models
+{{end}}
 from src.shared.di.app_root_provider import application_root_provider
 from src.shared.web.api_settings import APISettings
+{{if .Tenancy}}
+import asyncio
+
 from src.shared.web.bootstrap import provision_tenant_zero
+{{end}}
 from src.shared.web.exception_handling.exception_handling import setup_exception_handlers
 from src.shared.web.middlewares.cors_middleware import get_cors_middleware_kwargs
 from src.shared.web.middlewares.request_context_middleware import RequestContextMiddleware
@@ -30,9 +37,13 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     идёт с ретраями, пока зависимости (Authentik/OpenBao/PostgreSQL) ещё
     поднимаются.
     """
+{{- if or (eq .DB "sqlalchemy-postgres") (eq .DB "sqlalchemy-mysql")}}
     engine = await application_root_provider.get(AsyncEngine)
     await init_models(engine)
+{{- end}}
+{{- if .Tenancy}}
     asyncio.create_task(provision_tenant_zero())
+{{- end}}
     yield
 
 

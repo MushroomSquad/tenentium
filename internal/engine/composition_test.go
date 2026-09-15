@@ -4,7 +4,15 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"projectgen/templates"
 )
+
+func TestRegisterFastAPIComposition_AllPathsExist(t *testing.T) {
+	if err := RegisterFastAPIComposition(templates.FS); err != nil {
+		t.Fatalf("RegisterFastAPIComposition: %v", err)
+	}
+}
 
 func TestCollectAxisContribution_GathersContribFragmentsForDeclaredProtocols(t *testing.T) {
 	dir := t.TempDir()

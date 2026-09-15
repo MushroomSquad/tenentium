@@ -111,6 +111,25 @@ func CollectAxisContribution(templatesFS fs.FS, axis, value string, bc BuildCont
 	return out, compositionFragments, nil
 }
 
+// RegisterFastAPIComposition registers FastAPI's composition-root
+// templates (providers.py, router.py, exception_map.py) against
+// templatesFS. Call this explicitly — from cmd/generator's main() and
+// from any test exercising Generate with framework=fastapi — never from a
+// package-level func init() or var initializer, so a missing embedded
+// path surfaces as a normal error return instead of a startup panic.
+func RegisterFastAPIComposition(templatesFS fs.FS) error {
+	for filename, embeddedPath := range map[string]string{
+		"src/shared/di/providers.py":                        "framework/fastapi/composition/providers.py.tmpl",
+		"src/shared/web/routes/router.py":                    "framework/fastapi/composition/router.py.tmpl",
+		"src/shared/web/exception_handling/exception_map.py": "framework/fastapi/composition/exception_map.py.tmpl",
+	} {
+		if err := RegisterCompositionTemplate(templatesFS, "fastapi", filename, embeddedPath); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func fragmentNameFromFile(relPath string) string {
 	base := path.Base(relPath)
 	return base // contrib/ files are expected to be named fragment.<marker>.<ext>; renderTree already stripped the "fragment." prefix and extension for files matching that convention, so this is only reached for a misnamed contrib file — surfaced as a marker name equal to the raw filename, which will fail Assemble's unknown-marker check loudly rather than silently.
