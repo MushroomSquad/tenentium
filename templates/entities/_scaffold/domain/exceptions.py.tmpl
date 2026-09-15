@@ -1,0 +1,7 @@
+from src.shared_kernel.exceptions import DomainError
+
+
+class {{.EntityClassName}}Error(DomainError):
+    """Base domain error for `{{.EntityName}}`."""
+
+    detail = '{{.EntityClassName}} error'

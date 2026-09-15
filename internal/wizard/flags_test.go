@@ -70,3 +70,14 @@ func TestParseFlags_UnrecognizedSecrets_Errors(t *testing.T) {
 		t.Fatalf("expected error for an unrecognized --secrets value")
 	}
 }
+
+func TestParseFlags_TeamEntityWithoutTenancy_Errors(t *testing.T) {
+	_, _, err := ParseFlags([]string{
+		"--target", "./out", "--project-name", "acme", "--framework", "fastapi",
+		"--db", "sqlalchemy-postgres", "--tenancy=false", "--layout", "feature-first",
+		"--auth", "self-hosted", "--secrets", "none", "--entities", "team",
+	})
+	if err == nil {
+		t.Fatalf("expected error: entity %q requires tenancy=true, rejected before any file is written", "team")
+	}
+}

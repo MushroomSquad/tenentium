@@ -1,0 +1,20 @@
+from typing import Annotated
+
+from dishka.integrations.fastapi import FromDishka, inject
+from fastapi import APIRouter, Depends
+
+from src.shared.auth.http.dependencies import authenticate_request
+from src.shared.auth_context import AuthContext
+from {{modpath .EntityName "application" (printf "%s.use_case" .UseCaseName)}} import {{.UseCaseClassName}}UseCase
+
+router = APIRouter()
+
+
+@router.post('/')
+@inject
+async def {{.UseCaseName}}(
+    slug: str,
+    auth_context: Annotated[AuthContext, Depends(authenticate_request)],
+    use_case: FromDishka[{{.UseCaseClassName}}UseCase],
+) -> None:
+    raise NotImplementedError

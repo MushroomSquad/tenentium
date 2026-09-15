@@ -1,0 +1,51 @@
+from dishka import Provider, Scope, provide, provide_all
+
+from {{modpath .EntityName "application" "change_team_member_role.use_case"}} import ChangeTeamMemberRoleUseCase
+from {{modpath .EntityName "application" "invite_team_member.use_case"}} import InviteTeamMemberUseCase
+from {{modpath .EntityName "application" "list_team_members.use_case"}} import ListTeamMembersUseCase
+from {{modpath .EntityName "application" "remove_team_member.use_case"}} import RemoveTeamMemberUseCase
+from {{modpath .EntityName "domain" "policies"}} import TeamPolicies
+from {{modpath .EntityName "domain" "ports.team_policies"}} import ITeamPoliciesPort
+from {{modpath .EntityName "domain" "ports.team_repository"}} import ITeamRepositoryPort
+from {{modpath .EntityName "infrastructure" "adapters.inbound.http.change_team_member_role.presenter"}} import (
+    ChangeTeamMemberRolePresenter,
+)
+from {{modpath .EntityName "infrastructure" "adapters.inbound.http.get_current_user.presenter"}} import (
+    GetCurrentUserPresenter,
+)
+from {{modpath .EntityName "infrastructure" "adapters.inbound.http.invite_team_member.presenter"}} import (
+    InviteTeamMemberPresenter,
+)
+from {{modpath .EntityName "infrastructure" "adapters.inbound.http.list_team_members.presenter"}} import (
+    ListTeamMembersPresenter,
+)
+from {{modpath .EntityName "infrastructure" "adapters.outbound.authentik.authentik_team_repository"}} import (
+    AuthentikTeamRepository,
+)
+from {{modpath .EntityName "infrastructure" "adapters.outbound.authentik.authentik_users_groups_client"}} import (
+    AuthentikUsersGroupsClient,
+)
+
+
+class TeamProvider(Provider):
+    scope = Scope.REQUEST
+
+    policies = provide(TeamPolicies, provides=ITeamPoliciesPort)
+
+    users_groups_client = provide(AuthentikUsersGroupsClient)
+
+    repository = provide(AuthentikTeamRepository, provides=ITeamRepositoryPort)
+
+    use_cases = provide_all(
+        ListTeamMembersUseCase,
+        InviteTeamMemberUseCase,
+        ChangeTeamMemberRoleUseCase,
+        RemoveTeamMemberUseCase,
+    )
+
+    presenters = provide_all(
+        ListTeamMembersPresenter,
+        InviteTeamMemberPresenter,
+        ChangeTeamMemberRolePresenter,
+        GetCurrentUserPresenter,
+    )

@@ -139,6 +139,51 @@ func ValidateTenancyFrameworkSupport(tenancy bool, framework string) error {
 	return nil
 }
 
+// EntityRequirement expresses a demo entity's real domain-fit constraints
+// on the axes it was implemented against — the same idea as
+// ValidateTenancyConsistency, one level down (per-entity instead of
+// per-axis). A missing entry means the entity has no constraint (the
+// default for anything scaffolded fresh via add-entity).
+type EntityRequirement struct {
+	RequiresTenancy     bool
+	RequiresAuthAdapter string   // empty = no constraint
+	SupportedFrameworks []string // empty = all frameworks
+}
+
+// EntityRequirements maps a demo entity name to its requirements. "team"
+// models org-scoped membership backed directly by Authentik's users/groups
+// API (its outbound adapters call Authentik's Admin API, not a generic
+// auth port), which does not exist without tenancy=true; its infrastructure
+// layer only exists under templates/framework/fastapi/entity-inbound/team
+// in this revision, hence SupportedFrameworks.
+var EntityRequirements = map[string]EntityRequirement{
+	"team": {RequiresTenancy: true, RequiresAuthAdapter: "authentik", SupportedFrameworks: []string{"fastapi"}},
+}
+
+// ValidateEntities enforces EntityRequirements against the entities a
+// BuildContext (or manifest) selects, alongside its tenancy/auth/framework
+// axes. Called from every place an entity list is finalized before
+// rendering: wizard.ParseFlags, wizard.LoadConfig, wizard.RunInteractive,
+// engine.Generate, and wizard.AddEntity.
+func ValidateEntities(entities []string, tenancy bool, authAdapter, framework string) error {
+	for _, e := range entities {
+		req, ok := EntityRequirements[e]
+		if !ok {
+			continue
+		}
+		if req.RequiresTenancy && !tenancy {
+			return fmt.Errorf("entity %q requires tenancy=true", e)
+		}
+		if req.RequiresAuthAdapter != "" && authAdapter != req.RequiresAuthAdapter {
+			return fmt.Errorf("entity %q requires auth adapter %q, got %q", e, req.RequiresAuthAdapter, authAdapter)
+		}
+		if len(req.SupportedFrameworks) > 0 && !contains(req.SupportedFrameworks, framework) {
+			return fmt.Errorf("entity %q is only available for frameworks %v, got %q", e, req.SupportedFrameworks, framework)
+		}
+	}
+	return nil
+}
+
 func contains(xs []string, x string) bool {
 	for _, v := range xs {
 		if v == x {

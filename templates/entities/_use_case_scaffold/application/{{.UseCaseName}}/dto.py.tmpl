@@ -1,0 +1,14 @@
+from dataclasses import dataclass
+
+from src.shared.auth_context import AuthContext
+
+
+@dataclass(frozen=True, slots=True)
+class {{.UseCaseClassName}}InputDTO:
+    org_slug: str
+    auth_context: AuthContext
+
+
+@dataclass(frozen=True, slots=True)
+class {{.UseCaseClassName}}OutputDTO:
+    pass

@@ -33,6 +33,9 @@ func Generate(templatesFS fs.FS, bc BuildContext, targetDir string) error {
 	if err := compat.ValidateTenancyFrameworkSupport(bc.Tenancy, bc.Framework); err != nil {
 		return err
 	}
+	if err := compat.ValidateEntities(bc.Entities, bc.Tenancy, bc.AuthAdapter, bc.Framework); err != nil {
+		return err
+	}
 
 	resolver, err := layout.For(bc.Layout, "src")
 	if err != nil {

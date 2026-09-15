@@ -63,6 +63,9 @@ func LoadConfig(path string) (engine.BuildContext, error) {
 	if err := compat.ValidateTenancyFrameworkSupport(cfg.Tenancy, cfg.Framework); err != nil {
 		return engine.BuildContext{}, err
 	}
+	if err := compat.ValidateEntities(cfg.Entities, cfg.Tenancy, cfg.AuthAdapter, cfg.Framework); err != nil {
+		return engine.BuildContext{}, err
+	}
 	return engine.BuildContext{
 		ProjectName: cfg.ProjectName, Framework: cfg.Framework, DB: cfg.DB,
 		Tenancy: cfg.Tenancy, Layout: cfg.Layout, AuthAdapter: cfg.AuthAdapter,

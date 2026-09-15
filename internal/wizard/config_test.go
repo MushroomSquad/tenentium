@@ -97,6 +97,24 @@ secrets_adapter: bogus
 	}
 }
 
+func TestLoadConfig_TeamEntityWithoutTenancy_Errors(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "project.yaml")
+	os.WriteFile(path, []byte(`
+project_name: acme
+framework: fastapi
+db: sqlalchemy-postgres
+tenancy: false
+layout: feature-first
+auth_adapter: self-hosted
+secrets_adapter: none
+entities: [team]
+`), 0o644)
+	if _, err := LoadConfig(path); err == nil {
+		t.Fatalf("expected error: entity %q requires tenancy=true, rejected before any file is written", "team")
+	}
+}
+
 func TestLoadConfig_MissingFile_Errors(t *testing.T) {
 	if _, err := LoadConfig(filepath.Join(t.TempDir(), "does-not-exist.yaml")); err == nil {
 		t.Fatalf("expected error for missing config file")

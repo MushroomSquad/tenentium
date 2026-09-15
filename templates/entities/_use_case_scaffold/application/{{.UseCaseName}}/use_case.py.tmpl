@@ -1,0 +1,9 @@
+from {{modpath .EntityName "application" (printf "%s.dto" .UseCaseName)}} import (
+    {{.UseCaseClassName}}InputDTO,
+    {{.UseCaseClassName}}OutputDTO,
+)
+
+
+class {{.UseCaseClassName}}UseCase:
+    async def execute(self, input_dto: {{.UseCaseClassName}}InputDTO) -> {{.UseCaseClassName}}OutputDTO:
+        raise NotImplementedError

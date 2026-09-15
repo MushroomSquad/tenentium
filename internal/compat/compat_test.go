@@ -93,6 +93,27 @@ func TestValidateTenancyConsistency_TenancyOnRequiresAuthentikSQLAlchemyOpenbao(
 	}
 }
 
+func TestValidateEntities_TeamRequiresTenancyAndAuthentik(t *testing.T) {
+	if err := ValidateEntities([]string{"team"}, false, "authentik", "fastapi"); err == nil {
+		t.Fatalf("expected error: team requires tenancy=true")
+	}
+	if err := ValidateEntities([]string{"team"}, true, "self-hosted", "fastapi"); err == nil {
+		t.Fatalf("expected error: team requires auth=authentik")
+	}
+	if err := ValidateEntities([]string{"team"}, true, "authentik", "flask"); err == nil {
+		t.Fatalf("expected error: team is fastapi-only in this revision")
+	}
+	if err := ValidateEntities([]string{"team"}, true, "authentik", "fastapi"); err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+}
+
+func TestValidateEntities_UnknownEntityHasNoConstraint(t *testing.T) {
+	if err := ValidateEntities([]string{"invoice"}, false, "self-hosted", "flask"); err != nil {
+		t.Fatalf("expected no error for an entity with no requirements, got %v", err)
+	}
+}
+
 func TestValidateTenancyFrameworkSupport(t *testing.T) {
 	if err := ValidateTenancyFrameworkSupport(true, "fastapi"); err != nil {
 		t.Fatalf("expected fastapi to support tenancy, got %v", err)

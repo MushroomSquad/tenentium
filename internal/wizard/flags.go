@@ -73,6 +73,9 @@ func ParseFlags(args []string) (engine.BuildContext, string, error) {
 	if *entitiesCSV != "" {
 		entities = strings.Split(*entitiesCSV, ",")
 	}
+	if err := compat.ValidateEntities(entities, *tenancy, *auth, *framework); err != nil {
+		return engine.BuildContext{}, "", err
+	}
 	return engine.BuildContext{
 		ProjectName: *projectName, Framework: *framework, DB: *db, Tenancy: *tenancy,
 		Layout: *layoutFlag, AuthAdapter: *auth, SecretsAdapter: *secrets, Temporal: *temporal,

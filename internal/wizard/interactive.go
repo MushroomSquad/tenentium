@@ -120,6 +120,9 @@ func RunInteractive(p Prompter) (engine.BuildContext, string, error) {
 	if err := compat.Validate(bc.Framework, bc.DB, bc.Layout); err != nil {
 		return engine.BuildContext{}, "", err
 	}
+	if err := compat.ValidateEntities(bc.Entities, bc.Tenancy, bc.AuthAdapter, bc.Framework); err != nil {
+		return engine.BuildContext{}, "", err
+	}
 	if err := compat.ValidateTenancyConsistency(bc.Tenancy, bc.DB, bc.AuthAdapter, bc.SecretsAdapter); err != nil {
 		return engine.BuildContext{}, "", err
 	}

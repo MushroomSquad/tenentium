@@ -67,6 +67,21 @@ func TestGenerate_WritesFilesCompositionRootManifestAndDerivedInitFiles(t *testi
 	}
 }
 
+func TestGenerate_TeamEntityWithoutTenancy_ErrorsBeforeWritingAnyFile(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "out")
+	bc := BuildContext{
+		ProjectName: "acme", Framework: "fastapi", DB: "none", Tenancy: false,
+		AuthAdapter: "self-hosted", SecretsAdapter: "none", Layout: "feature-first",
+		Entities: []string{"team"},
+	}
+	if err := Generate(templates.FS, bc, target); err == nil {
+		t.Fatalf("expected error: entity %q requires tenancy=true, rejected before any file is written", "team")
+	}
+	if _, err := os.Stat(target); err == nil {
+		t.Errorf("target directory must not be created when ValidateEntities rejects the build context")
+	}
+}
+
 func TestGenerate_TargetAlreadyExists_Errors(t *testing.T) {
 	fsys := os.DirFS("testdata")
 	target := t.TempDir()

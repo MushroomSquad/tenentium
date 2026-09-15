@@ -1,0 +1,7 @@
+from {{modpath .EntityName "application" (printf "%s.dto" .UseCaseName)}} import {{.UseCaseClassName}}OutputDTO
+from {{modpath .EntityName "infrastructure" (printf "%s.web_models" .UseCaseName)}} import {{.UseCaseClassName}}WebOutputModel
+
+
+class {{.UseCaseClassName}}Presenter:
+    def present(self, output_dto: {{.UseCaseClassName}}OutputDTO) -> {{.UseCaseClassName}}WebOutputModel:
+        raise NotImplementedError
