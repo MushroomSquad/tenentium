@@ -17,10 +17,10 @@ from src.shared.db.base.models import BaseDBModel
 async def init_models(engine: AsyncEngine) -> None:
     # Импорт нужен, чтобы ORM-модели зарегистрировались в BaseDBModel.metadata
     # до вызова create_all — иначе таблица не будет создана.
-{{if .Tenancy}}
+{{- if .Tenancy}}
     from src.tenancy.infrastructure.adapters.outbound.postgres.models import (  # noqa: F401
         TenantModel,
     )
-{{end}}
+{{- end}}
     async with engine.begin() as conn:
         await conn.run_sync(BaseDBModel.metadata.create_all)
