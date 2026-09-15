@@ -75,7 +75,15 @@ func runAddEntity(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if fs.NArg() < 1 {
-		fmt.Fprintln(stderr, "usage: generator add-entity <name> [--dir .] [--force] [--use-case verb_noun]")
+		fmt.Fprintln(stderr, "usage: generator add-entity [--dir .] [--force] [--use-case verb_noun] <name>")
+		return 1
+	}
+	// Go's flag package stops parsing at the first non-flag argument, so
+	// `add-entity widget --use-case list_widgets` would silently drop
+	// --use-case into fs.Args() and scaffold nothing. Reject the trailing
+	// arguments instead of ignoring them.
+	if fs.NArg() > 1 {
+		fmt.Fprintf(stderr, "unexpected arguments after entity name: %v\nflags must precede the entity name: generator add-entity [--dir .] [--force] [--use-case verb_noun] <name>\n", fs.Args()[1:])
 		return 1
 	}
 	entityName := fs.Arg(0)

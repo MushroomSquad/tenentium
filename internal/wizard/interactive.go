@@ -13,6 +13,25 @@ type Prompter interface {
 	AskBool(prompt string) (bool, error)
 }
 
+// implementedFrameworkOptions is the sorted set of frameworks the wizard
+// may offer: those with FrameworkInfo.Implemented set, i.e. the ones that
+// actually have template subtrees. compat.Frameworks also describes
+// frameworks the compatibility matrix knows about but that cannot be
+// generated yet (django, robyn) — offering those produced a confident-looking
+// prompt whose every answer ends in a render failure, the same
+// "asked-then-rejected" defect spec §10 exists to prevent.
+func implementedFrameworkOptions() []string {
+	options := make([]string, 0, len(compat.Frameworks))
+	for name, info := range compat.Frameworks {
+		if !info.Implemented {
+			continue
+		}
+		options = append(options, name)
+	}
+	sort.Strings(options)
+	return options
+}
+
 func RunInteractive(p Prompter) (engine.BuildContext, string, error) {
 	projectName, err := p.AskText("Project name (lowercase snake_case)")
 	if err != nil {
@@ -33,12 +52,7 @@ func RunInteractive(p Prompter) (engine.BuildContext, string, error) {
 	// be asked, not asked then rejected; asking tenancy first and
 	// discovering django/robyn/mongodb-only choices can't honor it was
 	// the exact bug the fourth review round found).
-	frameworkOptions := make([]string, 0, len(compat.Frameworks))
-	for name := range compat.Frameworks {
-		frameworkOptions = append(frameworkOptions, name)
-	}
-	sort.Strings(frameworkOptions)
-	framework, err := p.AskString("Framework", frameworkOptions)
+	framework, err := p.AskString("Framework", implementedFrameworkOptions())
 	if err != nil {
 		return engine.BuildContext{}, "", err
 	}

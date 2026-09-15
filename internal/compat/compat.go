@@ -19,20 +19,28 @@ type FrameworkInfo struct {
 	ValidLayouts         []string
 	CompositionProtocols []string
 	DI                   DIMechanism
+	// Implemented is true only for frameworks that actually ship template
+	// subtrees in this revision. The compatibility matrix intentionally
+	// describes more frameworks than are implemented (Tasks 31-32), but the
+	// interactive wizard must not offer a choice that cannot be generated.
+	Implemented bool
 }
 
 var Frameworks = map[string]FrameworkInfo{
 	"fastapi": {
 		Name: "fastapi", DI: DIDishka, ValidLayouts: bothLayouts, ValidDBs: sqlOrNoDB,
 		CompositionProtocols: []string{"dishka", "fastapi-router", "fastapi-exceptions"},
+		Implemented:          true,
 	},
 	"flask": {
 		Name: "flask", DI: DIDishka, ValidLayouts: bothLayouts, ValidDBs: sqlOrNoDB,
 		CompositionProtocols: []string{"dishka"},
+		Implemented:          true,
 	},
 	"litestar": {
 		Name: "litestar", DI: DIDishka, ValidLayouts: bothLayouts, ValidDBs: sqlOrNoDB,
 		CompositionProtocols: []string{"dishka"},
+		Implemented:          true,
 	},
 	"robyn": {
 		Name: "robyn", DI: DIManual, ValidLayouts: bothLayouts, ValidDBs: sqlOrNoDB,

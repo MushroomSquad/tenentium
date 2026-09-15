@@ -31,6 +31,15 @@ func AddEntity(templatesFS fs.FS, projectDir, entityName string, opts AddEntityO
 	if err != nil {
 		return fmt.Errorf("%s does not look like a project created by this generator: %w", projectDir, err)
 	}
+	// Fail loudly on a manifest naming a framework this generator doesn't
+	// know (hand-edited, or written by an incompatible version): without
+	// this, compat.ProtocolsFor below returns no protocols, every axis
+	// contributes zero composition fragments, and add-entity silently
+	// rewrites providers.py/router.py with every axis provider stripped out
+	// — while reporting success.
+	if _, ok := compat.Frameworks[m.Framework]; !ok {
+		return fmt.Errorf("manifest at %s names unknown framework %q", manifestPath, m.Framework)
+	}
 
 	newEntities := append(append([]string{}, m.Entities...), entityName)
 	if err := compat.ValidateEntities(newEntities, m.Tenancy, m.AuthAdapter, m.Framework); err != nil {
@@ -94,6 +103,17 @@ func AddEntity(templatesFS fs.FS, projectDir, entityName string, opts AddEntityO
 		if err := writeScaffoldFiles(projectDir, ucFiles, opts.Force); err != nil {
 			return err
 		}
+		// Record the use case BEFORE regenerating, so this same pass renders
+		// its route-import/route-include fragments, and so every later
+		// add-entity call (which rebuilds the composition root from scratch)
+		// replays it instead of dropping its route registration.
+		if m.UseCases == nil {
+			m.UseCases = map[string][]string{}
+		}
+		if !containsStr(m.UseCases[entityName], opts.UseCase) {
+			m.UseCases[entityName] = append(m.UseCases[entityName], opts.UseCase)
+			sort.Strings(m.UseCases[entityName])
+		}
 	}
 
 	// 2. Regenerate composition-root files, hash-guarded against hand edits.
@@ -118,7 +138,10 @@ func regenerateCompositionRoots(templatesFS fs.FS, projectDir string, bc engine.
 	// add-entity's (patch an existing one file-by-file) — factor the
 	// shared loop into an unexported engine helper if the two need to
 	// converge further later.
-	protocols, _ := compat.ProtocolsFor(bc.Framework)
+	protocols, err := compat.ProtocolsFor(bc.Framework)
+	if err != nil {
+		return err
+	}
 	compositionFragments := map[string][]engine.RenderedFragment{}
 	for _, sel := range bc.ActiveAxes() {
 		_, compFrags, err := engine.CollectAxisContribution(templatesFS, sel.Axis, sel.Value, bc, protocols)
@@ -155,6 +178,28 @@ func regenerateCompositionRoots(templatesFS fs.FS, projectDir string, bc engine.
 		}
 		for _, f := range append(entFrags, fwEntFrags...) {
 			compositionFragments[f.Name] = append(compositionFragments[f.Name], f)
+		}
+
+		// Replay every use case previously added to this entity via
+		// `add-entity --use-case`. The composition root is rebuilt from
+		// scratch here, so a use case's route-import/route-include fragments
+		// have to be re-rendered on every pass or the registration written by
+		// an earlier call disappears the next time any entity is added.
+		// Ranging a missing key on a nil map is a safe no-op, which is
+		// exactly right for a pre-existing manifest, and for frameworks where
+		// --use-case is rejected before anything is ever recorded.
+		for _, useCase := range m.UseCases[entityName] {
+			_, ucEntFrags, err := engine.RenderEntityNamed(templatesFS, "_use_case_scaffold", entityName, useCase, bc, resolver)
+			if err != nil {
+				return err
+			}
+			_, ucFwFrags, err := engine.RenderFrameworkEntityNamed(templatesFS, bc.Framework, "_use_case_scaffold", entityName, useCase, bc, resolver)
+			if err != nil {
+				return err
+			}
+			for _, f := range append(ucEntFrags, ucFwFrags...) {
+				compositionFragments[f.Name] = append(compositionFragments[f.Name], f)
+			}
 		}
 	}
 
