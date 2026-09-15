@@ -1,0 +1,8 @@
+from litestar import get
+
+
+@get('/api/v1/{slug:str}/{{.EntityName}}')
+async def {{.EntityName}}_list(slug: str) -> dict:
+    # TODO: wire a real use case (manual DI — see
+    # internal/compat.Frameworks["litestar"].DI).
+    return {}

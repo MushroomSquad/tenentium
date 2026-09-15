@@ -148,6 +148,24 @@ func RegisterFlaskComposition(templatesFS fs.FS) error {
 	return nil
 }
 
+// RegisterLitestarComposition registers Litestar's composition-root
+// templates (providers.py, routes.py) against templatesFS. Call this
+// explicitly — from cmd/generator's main() and from any test exercising
+// Generate with framework=litestar — never from a package-level func
+// init() or var initializer, so a missing embedded path surfaces as a
+// normal error return instead of a startup panic.
+func RegisterLitestarComposition(templatesFS fs.FS) error {
+	for filename, embeddedPath := range map[string]string{
+		"src/shared/di/providers.py":      "framework/litestar/composition/providers.py.tmpl",
+		"src/shared/web/routes/routes.py": "framework/litestar/composition/routes.py.tmpl",
+	} {
+		if err := RegisterCompositionTemplate(templatesFS, "litestar", filename, embeddedPath); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func fragmentNameFromFile(relPath string) string {
 	base := path.Base(relPath)
 	return base // contrib/ files are expected to be named fragment.<marker>.<ext>; renderTree already stripped the "fragment." prefix and extension for files matching that convention, so this is only reached for a misnamed contrib file — surfaced as a marker name equal to the raw filename, which will fail Assemble's unknown-marker check loudly rather than silently.

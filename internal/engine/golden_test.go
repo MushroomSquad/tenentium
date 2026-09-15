@@ -15,6 +15,9 @@ func TestGolden_ReferenceProfile_MatchesFixtures(t *testing.T) {
 	if err := RegisterFlaskComposition(templates.FS); err != nil {
 		t.Fatalf("RegisterFlaskComposition: %v", err)
 	}
+	if err := RegisterLitestarComposition(templates.FS); err != nil {
+		t.Fatalf("RegisterLitestarComposition: %v", err)
+	}
 	cases := []struct {
 		name string
 		bc   BuildContext
@@ -31,6 +34,11 @@ func TestGolden_ReferenceProfile_MatchesFixtures(t *testing.T) {
 		}},
 		{"flask-nontenant-feature-first", BuildContext{
 			ProjectName: "acme", Framework: "flask", DB: "sqlalchemy-postgres",
+			Tenancy: false, Layout: "feature-first", AuthAdapter: "self-hosted",
+			SecretsAdapter: "none", Temporal: false,
+		}},
+		{"litestar-nontenant-feature-first", BuildContext{
+			ProjectName: "acme", Framework: "litestar", DB: "sqlalchemy-postgres",
 			Tenancy: false, Layout: "feature-first", AuthAdapter: "self-hosted",
 			SecretsAdapter: "none", Temporal: false,
 		}},

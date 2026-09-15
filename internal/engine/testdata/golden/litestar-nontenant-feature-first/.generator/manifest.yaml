@@ -1,0 +1,13 @@
+generator_version: 0.1.0
+project_name: acme
+framework: litestar
+db: sqlalchemy-postgres
+tenancy: false
+layout: feature-first
+auth_adapter: self-hosted
+secrets_adapter: none
+temporal: false
+entities: []
+composition_hashes:
+    src/shared/di/providers.py: 8123603f936c7072510cae2a1fa0a114f8beecaccb2b0e8b87221573e6190a5d
+    src/shared/web/routes/routes.py: 4c1c5410b42b5e7d3e7812af8acd093c807e34beb53cd2537668b1705057231d
