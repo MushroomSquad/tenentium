@@ -1,6 +1,7 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -57,8 +58,25 @@ func runNew(args []string, stdout, stderr io.Writer) int {
 }
 
 func runAddEntity(args []string, stdout, stderr io.Writer) int {
-	fmt.Fprintln(stderr, "not implemented yet")
-	return 1
+	fs := flag.NewFlagSet("add-entity", flag.ContinueOnError)
+	dir := fs.String("dir", ".", "project directory (must contain .generator/manifest.yaml)")
+	force := fs.Bool("force", false, "overwrite scaffold files that already exist")
+	useCase := fs.String("use-case", "", "also scaffold a full vertical slice for this use case")
+	if err := fs.Parse(args); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if fs.NArg() < 1 {
+		fmt.Fprintln(stderr, "usage: generator add-entity <name> [--dir .] [--force] [--use-case verb_noun]")
+		return 1
+	}
+	entityName := fs.Arg(0)
+	if err := wizard.AddEntity(templates.FS, *dir, entityName, wizard.AddEntityOptions{Force: *force, UseCase: *useCase}); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Added entity %q and regenerated its composition-root registrations.\n", entityName)
+	return 0
 }
 
 func main() {
