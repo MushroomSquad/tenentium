@@ -5,7 +5,11 @@ from fastapi import APIRouter, Depends
 
 from src.shared.auth.http.dependencies import authenticate_request
 from src.shared.auth_context import AuthContext
+from src.shared.web.web_models import BaseWebOutputModel
+from {{modpath .EntityName "application" (printf "%s.dto" .UseCaseName)}} import {{.UseCaseClassName}}InputDTO
 from {{modpath .EntityName "application" (printf "%s.use_case" .UseCaseName)}} import {{.UseCaseClassName}}UseCase
+from {{modpath .EntityName "infrastructure" (printf "%s.presenter" .UseCaseName)}} import {{.UseCaseClassName}}Presenter
+from {{modpath .EntityName "infrastructure" (printf "%s.web_models" .UseCaseName)}} import {{.UseCaseClassName}}WebOutputModel
 
 router = APIRouter()
 
@@ -16,5 +20,10 @@ async def {{.UseCaseName}}(
     slug: str,
     auth_context: Annotated[AuthContext, Depends(authenticate_request)],
     use_case: FromDishka[{{.UseCaseClassName}}UseCase],
-) -> None:
-    raise NotImplementedError
+    presenter: FromDishka[{{.UseCaseClassName}}Presenter],
+) -> BaseWebOutputModel[{{.UseCaseClassName}}WebOutputModel]:
+    output_dto = await use_case.execute(
+        {{.UseCaseClassName}}InputDTO(org_slug=slug, auth_context=auth_context)
+    )
+    result = presenter.present(output_dto)
+    return result.as_web_output()

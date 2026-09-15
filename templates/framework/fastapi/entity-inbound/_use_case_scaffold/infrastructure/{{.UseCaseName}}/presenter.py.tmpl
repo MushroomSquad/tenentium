@@ -4,4 +4,4 @@ from {{modpath .EntityName "infrastructure" (printf "%s.web_models" .UseCaseName
 
 class {{.UseCaseClassName}}Presenter:
     def present(self, output_dto: {{.UseCaseClassName}}OutputDTO) -> {{.UseCaseClassName}}WebOutputModel:
-        raise NotImplementedError
+        return {{.UseCaseClassName}}WebOutputModel()
