@@ -102,3 +102,18 @@ func TestLoadConfig_MissingFile_Errors(t *testing.T) {
 		t.Fatalf("expected error for missing config file")
 	}
 }
+
+func TestLoadConfig_BlankProjectName_Errors(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "project.yaml")
+	os.WriteFile(path, []byte(`
+framework: fastapi
+db: sqlalchemy-postgres
+layout: feature-first
+auth_adapter: self-hosted
+secrets_adapter: none
+`), 0o644)
+	if _, err := LoadConfig(path); err == nil {
+		t.Fatalf("expected error for a config with no project_name")
+	}
+}

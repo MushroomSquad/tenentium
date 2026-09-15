@@ -48,6 +48,9 @@ func LoadConfig(path string) (engine.BuildContext, error) {
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return engine.BuildContext{}, fmt.Errorf("parsing config %s: %w", path, err)
 	}
+	if err := ValidateIdentifier(cfg.ProjectName); err != nil {
+		return engine.BuildContext{}, err
+	}
 	if err := compat.Validate(cfg.Framework, cfg.DB, cfg.Layout); err != nil {
 		return engine.BuildContext{}, err
 	}
