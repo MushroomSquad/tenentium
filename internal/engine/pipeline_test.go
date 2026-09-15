@@ -122,6 +122,48 @@ func TestFastAPIApplicationPy_ImportAndCallSiteGuardsMatchDBAndTenancy(t *testin
 	}
 }
 
+// TestSQLAlchemyPostgresInitDb_TenantModelImportGuardedByTenancy is the
+// render-time regression test for the bug where init_db.py's
+// init_models(engine) imports TenantModel from src.tenancy... inside its
+// own function body purely to register it with SQLAlchemy metadata. That
+// import is invisible to any whole-module import walk (it only runs when
+// init_models is actually called, never at import time), so the only
+// cheap way to catch a --tenancy=false render still containing it is a
+// direct substring assertion on the rendered file.
+func TestSQLAlchemyPostgresInitDb_TenantModelImportGuardedByTenancy(t *testing.T) {
+	cases := []struct {
+		name        string
+		tenancy     bool
+		wantPresent bool
+	}{
+		{name: "tenancy=false", tenancy: false, wantPresent: false},
+		{name: "tenancy=true", tenancy: true, wantPresent: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := RenderAxis(templates.FS, "db", "sqlalchemy-postgres", BuildContext{ProjectName: "acme", DB: "sqlalchemy-postgres", Tenancy: tc.tenancy})
+			if err != nil {
+				t.Fatalf("RenderAxis: %v", err)
+			}
+			var content string
+			found := false
+			for _, f := range out.Files {
+				if f.RelPath == "src/shared/db/init_db.py" {
+					content = string(f.Content)
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("src/shared/db/init_db.py not found in rendered files: %+v", out.Files)
+			}
+			if strings.Contains(content, "TenantModel") != tc.wantPresent {
+				t.Errorf("TenantModel presence = %v, want %v; content:\n%s", strings.Contains(content, "TenantModel"), tc.wantPresent, content)
+			}
+		})
+	}
+}
+
 func TestDeriveInitFiles_SkipsExistingSkipsNonSrc_CreatesNewOnes(t *testing.T) {
 	existing := map[string][]byte{"src/billing/__init__.py": nil}
 	files := []RenderedFile{

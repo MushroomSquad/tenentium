@@ -1,0 +1,15 @@
+  postgres:
+    image: docker.io/library/postgres:16-alpine
+    environment:
+      POSTGRES_DB: {{.ProjectName}}
+      POSTGRES_USER: {{.ProjectName}}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dev}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "{{.ProjectName}}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
