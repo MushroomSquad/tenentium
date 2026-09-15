@@ -1,0 +1,15 @@
+generator_version: 0.1.0
+project_name: acme
+framework: fastapi
+db: sqlalchemy-postgres
+tenancy: true
+layout: feature-first
+auth_adapter: authentik
+secrets_adapter: openbao
+temporal: false
+entities:
+    - team
+composition_hashes:
+    src/shared/di/providers.py: a9e5984b9cb247e0f52965d9ff636a25eec06bd1692ac8b630b502020c68876f
+    src/shared/web/exception_handling/exception_map.py: a2fa844e84e5df88b944e78f3e895eba7cee5dca30836e0afdb43a0a4995fee0
+    src/shared/web/routes/router.py: 2f20321350b0f27556e2ba9dc628a74798de848319e6197bc83e71b11ccb28c7
