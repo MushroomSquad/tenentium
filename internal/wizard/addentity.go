@@ -25,6 +25,11 @@ func AddEntity(templatesFS fs.FS, projectDir, entityName string, opts AddEntityO
 	if err := ValidateIdentifier(entityName); err != nil {
 		return err
 	}
+	if opts.UseCase != "" {
+		if err := ValidateIdentifier(opts.UseCase); err != nil {
+			return err
+		}
+	}
 
 	manifestPath := filepath.Join(projectDir, ".generator", "manifest.yaml")
 	m, err := manifest.Load(manifestPath)
@@ -41,7 +46,10 @@ func AddEntity(templatesFS fs.FS, projectDir, entityName string, opts AddEntityO
 		return fmt.Errorf("manifest at %s names unknown framework %q", manifestPath, m.Framework)
 	}
 
-	newEntities := append(append([]string{}, m.Entities...), entityName)
+	newEntities := append([]string{}, m.Entities...)
+	if !containsStr(newEntities, entityName) {
+		newEntities = append(newEntities, entityName)
+	}
 	if err := compat.ValidateEntities(newEntities, m.Tenancy, m.AuthAdapter, m.Framework); err != nil {
 		return err
 	}
@@ -76,9 +84,6 @@ func AddEntity(templatesFS fs.FS, projectDir, entityName string, opts AddEntityO
 	}
 
 	if opts.UseCase != "" {
-		if err := ValidateIdentifier(opts.UseCase); err != nil {
-			return err
-		}
 		ucDomainFiles, _, err := engine.RenderEntityNamed(templatesFS, "_use_case_scaffold", entityName, opts.UseCase, bc, resolver)
 		if err != nil {
 			return fmt.Errorf("rendering use-case scaffold: %w", err)
